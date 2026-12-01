@@ -19,22 +19,19 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,24 +46,18 @@ import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.device.BoundedRootCommandExecutor
 import io.github.mangi.eta.agent.device.DeviceLocationProvider
 import io.github.mangi.eta.agent.device.RootAccess
-import io.github.mangi.eta.agent.runtime.AgentRuntimeService
-import io.github.mangi.eta.agent.runtime.AgentRuntimeWire
 import io.github.mangi.eta.ui.screens.scheduled.ScheduledTaskDetailScreen
 import io.github.mangi.eta.ui.screens.scheduled.ScheduledTaskEditorScreen
 import io.github.mangi.eta.ui.screens.scheduled.ScheduledTasksScreen
 import io.github.mangi.eta.core.AndroidAgentLogger
-import io.github.mangi.eta.data.model.AppearanceUiStyle
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
-import io.github.mangi.eta.ui.AppearanceSettingsScreen
+import io.github.mangi.eta.ui.screens.settings.AppearanceSettingsScreen
 import io.github.mangi.eta.ui.IncomingShareRequest
-import io.github.mangi.eta.ui.SettingsScreen
+import io.github.mangi.eta.ui.screens.settings.SettingsScreen
 import io.github.mangi.eta.ui.components.ChatImagePreviewHost
+import io.github.mangi.eta.ui.components.DialogActions
 import io.github.mangi.eta.ui.components.LocalChatImagePreviewer
-import io.github.mangi.eta.ui.components.MiuixDialogActions
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
-import io.github.mangi.eta.ui.components.coui.CouiConfirmDialog
-import io.github.mangi.eta.ui.components.coui.CouiInputDialog
-import io.github.mangi.eta.ui.components.coui.CouiNoticeDialog
 import io.github.mangi.eta.ui.model.AgentHomeAction
 import io.github.mangi.eta.ui.model.AgentMemoryAction
 import io.github.mangi.eta.ui.model.AgentSkillsAction
@@ -79,10 +70,10 @@ import io.github.mangi.eta.ui.model.PermissionStatusUi
 import io.github.mangi.eta.ui.model.roleplayChatUi
 import io.github.mangi.eta.ui.navigation.AgentNavigator
 import io.github.mangi.eta.ui.navigation.AppRoute
-import io.github.mangi.eta.ui.pages.providers.CommunityCatalogProviderScreen
-import io.github.mangi.eta.ui.pages.providers.CommunityCatalogScreen
-import io.github.mangi.eta.ui.pages.providers.ModelProviderDetailScreen
-import io.github.mangi.eta.ui.pages.providers.ModelProviderListScreen
+import io.github.mangi.eta.ui.screens.providers.CommunityCatalogProviderScreen
+import io.github.mangi.eta.ui.screens.providers.CommunityCatalogScreen
+import io.github.mangi.eta.ui.screens.providers.ModelProviderDetailScreen
+import io.github.mangi.eta.ui.screens.providers.ModelProviderListScreen
 import io.github.mangi.eta.ui.screens.backup.DataBackupScreen
 import io.github.mangi.eta.ui.screens.browser.AgentBrowserActivity
 import io.github.mangi.eta.agent.browser.BrowserSessionRegistry
@@ -110,10 +101,10 @@ import io.github.mangi.eta.ui.screens.imagegen.ImageGenGalleryScreen
 import io.github.mangi.eta.ui.screens.imagegen.ImageGenSettingsScreen
 import io.github.mangi.eta.ui.screens.tools.AgentToolsScreen
 import io.github.mangi.eta.ui.screens.tools.WebToolsSettingsScreen
-import io.github.mangi.eta.ui.voice.SpeechOssScreen
-import io.github.mangi.eta.ui.voice.SpeechRecognitionScreen
-import io.github.mangi.eta.ui.voice.SpeechSettingsScreen
-import io.github.mangi.eta.ui.voice.SpeechSynthesisScreen
+import io.github.mangi.eta.ui.screens.voice.SpeechOssScreen
+import io.github.mangi.eta.ui.screens.voice.SpeechRecognitionScreen
+import io.github.mangi.eta.ui.screens.voice.SpeechSettingsScreen
+import io.github.mangi.eta.ui.screens.voice.SpeechSynthesisScreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -129,6 +120,14 @@ import top.yukonga.miuix.kmp.nav.core.rememberNavBackStack
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import io.github.mangi.eta.ui.state.AgentAppState
+import io.github.mangi.eta.ui.state.ArchivedConversationRequest
+import io.github.mangi.eta.ui.state.CharacterLibraryViewModel
+import io.github.mangi.eta.ui.state.CommunityCatalogViewModel
+import io.github.mangi.eta.ui.state.ConversationMarkdownExporter
+import io.github.mangi.eta.ui.state.buildToolsState
 
 /**
  * Agent App 根组件：持有本地导航栈，并把 Screen actions 交给 [AgentAppState]。
@@ -170,12 +169,6 @@ fun AgentAppRoot(
     var navigationResetKey by rememberSaveable { mutableIntStateOf(0) }
     val appViewModel = viewModel<AgentAppViewModel>()
     val agentState = appViewModel.state
-    val keepScreenOn by AgentRuntimeService.keepScreenOn.collectAsState()
-    val view = LocalView.current
-    DisposableEffect(view, keepScreenOn) {
-        view.keepScreenOn = keepScreenOn
-        onDispose { view.keepScreenOn = false }
-    }
     val skills = appViewModel.skills
     val memory = appViewModel.memory
     val permissionHealth = appViewModel.permissionHealth
@@ -405,10 +398,11 @@ fun AgentAppRoot(
     }
     ChatImagePreviewHost {
         val previewer = LocalChatImagePreviewer.current
-        val activeRoute = backStack.lastOrNull()
-        LaunchedEffect(activeRoute, navigationResetKey) {
-            if (previewer?.request != null) {
-                previewer.closeImmediately()
+        LaunchedEffect(previewer, navigationResetKey) {
+            snapshotFlow { backStack.lastOrNull() }.collect {
+                if (previewer?.request != null) {
+                    previewer.closeImmediately()
+                }
             }
         }
         key(navigationResetKey) {
@@ -560,14 +554,14 @@ fun AgentAppRoot(
                         )
                     }
                     entry<AppRoute.Characters>(swipeDismiss = activeSwipeDismiss) {
-                        LaunchedEffect(backStack.lastOrNull() == AppRoute.Characters) {
-                            if (backStack.lastOrNull() == AppRoute.Characters) characterStore.loadLibrary()
+                        LaunchedEffect(Unit) {
+                            characterStore.loadLibrary()
                         }
                         CharacterLibraryScreen(characterStore, { if (navigator.current() == AppRoute.Characters) pushRoute(it) }, ::popRoute)
                     }
                     entry<AppRoute.CharacterDetail>(swipeDismiss = activeSwipeDismiss) { route ->
-                        LaunchedEffect(route.characterId, backStack.lastOrNull() == route) {
-                            if (backStack.lastOrNull() == route) characterStore.loadDetail(route.characterId)
+                        LaunchedEffect(route.characterId) {
+                            characterStore.loadDetail(route.characterId)
                         }
                         CharacterDetailScreen(route.characterId, characterStore, { if (navigator.current() == route) pushRoute(it) }, ::popRoute) { binding, greeting ->
                             if (navigator.current() == route) {
@@ -580,24 +574,24 @@ fun AgentAppRoot(
                         }
                     }
                     entry<AppRoute.CharacterEditor>(swipeDismiss = activeSwipeDismiss) { route ->
-                        LaunchedEffect(route.characterId, backStack.lastOrNull() == route) {
-                            if (backStack.lastOrNull() == route) characterStore.loadEditor(route.characterId)
+                        LaunchedEffect(route.characterId) {
+                            characterStore.loadEditor(route.characterId)
                         }
                         CharacterEditorScreen(route.characterId, characterStore, ::popRoute) { id ->
                             if (navigator.current() == route) navigator.replace(AppRoute.CharacterDetail(id))
                         }
                     }
                     entry<AppRoute.CharacterPersona>(swipeDismiss = activeSwipeDismiss) {
-                        LaunchedEffect(backStack.lastOrNull() == AppRoute.CharacterPersona) {
-                            if (backStack.lastOrNull() == AppRoute.CharacterPersona) characterStore.loadPersona()
+                        LaunchedEffect(Unit) {
+                            characterStore.loadPersona()
                         }
                         CharacterPersonaScreen(characterStore) {
                             if (navigator.current() == AppRoute.CharacterPersona) popRoute()
                         }
                     }
                     entry<AppRoute.CharacterMemory>(swipeDismiss = activeSwipeDismiss) { route ->
-                        LaunchedEffect(route.characterId, backStack.lastOrNull() == route) {
-                            if (backStack.lastOrNull() == route) characterStore.loadMemory(route.characterId)
+                        LaunchedEffect(route.characterId) {
+                            characterStore.loadMemory(route.characterId)
                         }
                         CharacterMemoryScreen(route.characterId, characterStore, ::popRoute)
                     }
@@ -899,303 +893,171 @@ fun AgentAppRoot(
         }
     }
 
-    when (LocalUiStyle.current) {
-        AppearanceUiStyle.COUI -> {
-            var retainedNotice by remember { mutableStateOf<String?>(null) }
-            characterStore.notice?.let { retainedNotice = it }
-            CouiNoticeDialog(
-                visible = characterStore.notice != null,
-                title = stringResource(R.string.conversation_dock_characters),
-                message = characterStore.notice ?: retainedNotice,
-                confirmText = stringResource(R.string.ui_misc_got_it),
-                onDismissRequest = characterStore::dismissNotice,
-                onDismissFinished = { if (characterStore.notice == null) retainedNotice = null },
+    val sceneBackdrop = currentGlassOverlayBackdrop()
+    var retainedNotice by remember { mutableStateOf<String?>(null) }
+    characterStore.notice?.let { retainedNotice = it }
+    GlassDialog(
+        show = characterStore.notice != null,
+        backdrop = sceneBackdrop,
+        title = stringResource(R.string.conversation_dock_characters),
+        summary = retainedNotice,
+        onDismissRequest = characterStore::dismissNotice,
+        onDismissFinished = { if (characterStore.notice == null) retainedNotice = null },
+    ) {
+        GlassDialogButton(
+            onClick = characterStore::dismissNotice,
+            role = GlassDialogButtonRole.Normal,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = stringResource(R.string.ui_misc_got_it),
+                style = MiuixTheme.textStyles.button,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
 
-            var retainedRename by remember { mutableStateOf<ConversationSummaryUi?>(null) }
-            conversationRenameTarget?.let { retainedRename = it }
-            val activeRename = conversationRenameTarget ?: retainedRename
-            val renameInputState = remember(activeRename?.id) {
-                TextFieldState(activeRename?.title.orEmpty())
-            }
-            CouiInputDialog(
-                visible = conversationRenameTarget != null,
-                title = stringResource(R.string.conversation_rename_title),
+    var retainedRename by remember { mutableStateOf<ConversationSummaryUi?>(null) }
+    conversationRenameTarget?.let { retainedRename = it }
+    val renameInputState = remember(retainedRename?.id) {
+        TextFieldState(retainedRename?.title.orEmpty())
+    }
+    GlassDialog(
+        show = conversationRenameTarget != null,
+        backdrop = sceneBackdrop,
+        title = stringResource(R.string.conversation_rename_title),
+        onDismissRequest = { conversationRenameTarget = null },
+        onDismissFinished = { if (conversationRenameTarget == null) retainedRename = null },
+    ) {
+        Column {
+            GlassTextField(
                 state = renameInputState,
-                placeholder = stringResource(R.string.conversation_rename_hint),
+                lineLimits = TextFieldLineLimits.SingleLine,
+                label = stringResource(R.string.conversation_rename_hint),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            DialogActions(
                 confirmText = stringResource(R.string.action_save),
-                confirmEnabled = renameInputState.text.isNotBlank() && activeRename != null,
+                confirmEnabled = renameInputState.text.isNotBlank() && retainedRename != null,
+                onCancel = { conversationRenameTarget = null },
                 onConfirm = {
-                    activeRename?.let { conversation ->
+                    retainedRename?.let { conversation ->
                         agentState.renameConversation(conversation.id, renameInputState.text.toString())
                     }
                     conversationRenameTarget = null
                 },
-                onDismissRequest = { conversationRenameTarget = null },
-                onDismissFinished = { if (conversationRenameTarget == null) retainedRename = null },
-            )
-
-            var retainedDelete by remember { mutableStateOf<ConversationSummaryUi?>(null) }
-            conversationDeleteTarget?.let { retainedDelete = it }
-            val activeDelete = conversationDeleteTarget ?: retainedDelete
-            val deleteMessage = activeDelete?.let { conversation ->
-                stringResource(
-                    if (conversation.isActiveRun) R.string.conversation_stop_and_delete_message else R.string.conversation_delete_message,
-                )
-            }
-            val deleteConfirmText = stringResource(
-                if (activeDelete?.isActiveRun == true) R.string.conversation_stop_and_delete else R.string.action_delete,
-            )
-            CouiConfirmDialog(
-                visible = conversationDeleteTarget != null,
-                title = stringResource(R.string.conversation_delete_title),
-                message = deleteMessage,
-                confirmText = deleteConfirmText,
-                confirmEnabled = activeDelete != null,
-                destructive = true,
-                onConfirm = {
-                    activeDelete?.let { conversation ->
-                        if ((backStack.lastOrNull() as? AppRoute.Browser)?.sessionKey == conversation.id) {
-                            navigator.popToHome()
-                        }
-                        agentState.deleteConversation(conversation.id)
-                    }
-                    conversationDeleteTarget = null
-                },
-                onDismissRequest = { conversationDeleteTarget = null },
-                onDismissFinished = { if (conversationDeleteTarget == null) retainedDelete = null },
-            )
-
-            var retainedMessageDelete by remember { mutableStateOf<MessageMutationTarget?>(null) }
-            messageDeleteTarget?.let { retainedMessageDelete = it }
-            val activeMessageDelete = messageDeleteTarget ?: retainedMessageDelete
-            val messageDeleteSummary = activeMessageDelete?.let { target ->
-                if (target.laterTurnCount == 0) {
-                    stringResource(R.string.conversation_delete_message_body)
-                } else {
-                    pluralStringResource(
-                        R.plurals.conversation_delete_later_turns,
-                        target.laterTurnCount,
-                        target.laterTurnCount,
-                    )
-                }
-            }
-            CouiConfirmDialog(
-                visible = messageDeleteTarget != null,
-                title = stringResource(R.string.conversation_delete_message_title),
-                message = messageDeleteSummary,
-                confirmText = stringResource(R.string.action_delete),
-                confirmEnabled = activeMessageDelete != null,
-                destructive = true,
-                onConfirm = {
-                    activeMessageDelete?.let { target ->
-                        agentState.deleteMessageTurn(target.messageId)
-                    }
-                    messageDeleteTarget = null
-                },
-                onDismissRequest = { messageDeleteTarget = null },
-                onDismissFinished = { if (messageDeleteTarget == null) retainedMessageDelete = null },
-            )
-
-            var retainedRegenerate by remember { mutableStateOf<MessageMutationTarget?>(null) }
-            messageRegenerateTarget?.let { retainedRegenerate = it }
-            val activeRegenerate = messageRegenerateTarget ?: retainedRegenerate
-            val regenerateSummary = activeRegenerate?.let { target ->
-                if (target.laterTurnCount == 0) {
-                    stringResource(R.string.conversation_regenerate_current_turn)
-                } else {
-                    pluralStringResource(
-                        R.plurals.conversation_regenerate_later_turns,
-                        target.laterTurnCount,
-                        target.laterTurnCount,
-                    )
-                }
-            }
-            CouiConfirmDialog(
-                visible = messageRegenerateTarget != null,
-                title = stringResource(R.string.conversation_regenerate_title),
-                message = regenerateSummary,
-                confirmText = stringResource(R.string.action_regenerate),
-                confirmEnabled = activeRegenerate != null,
-                destructive = true,
-                onConfirm = {
-                    activeRegenerate?.let { target ->
-                        agentState.regenerateMessage(target.messageId)
-                    }
-                    messageRegenerateTarget = null
-                },
-                onDismissRequest = { messageRegenerateTarget = null },
-                onDismissFinished = { if (messageRegenerateTarget == null) retainedRegenerate = null },
+                modifier = Modifier.padding(top = 16.dp),
             )
         }
-        AppearanceUiStyle.MIUIX -> {
-            val sceneBackdrop = currentGlassOverlayBackdrop()
-            var retainedNotice by remember { mutableStateOf<String?>(null) }
-            characterStore.notice?.let { retainedNotice = it }
-            GlassDialog(
-                show = characterStore.notice != null,
-                backdrop = sceneBackdrop,
-                title = stringResource(R.string.conversation_dock_characters),
-                summary = retainedNotice,
-                onDismissRequest = characterStore::dismissNotice,
-                onDismissFinished = { if (characterStore.notice == null) retainedNotice = null },
-            ) {
-                GlassDialogButton(
-                    onClick = characterStore::dismissNotice,
-                    role = GlassDialogButtonRole.Normal,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = stringResource(R.string.ui_misc_got_it),
-                        style = MiuixTheme.textStyles.button,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+    }
 
-            var retainedRename by remember { mutableStateOf<ConversationSummaryUi?>(null) }
-            conversationRenameTarget?.let { retainedRename = it }
-            val renameInputState = remember(retainedRename?.id) {
-                TextFieldState(retainedRename?.title.orEmpty())
-            }
-            GlassDialog(
-                show = conversationRenameTarget != null,
-                backdrop = sceneBackdrop,
-                title = stringResource(R.string.conversation_rename_title),
-                onDismissRequest = { conversationRenameTarget = null },
-                onDismissFinished = { if (conversationRenameTarget == null) retainedRename = null },
-            ) {
-                Column {
-                    GlassTextField(
-                        state = renameInputState,
-                        lineLimits = TextFieldLineLimits.SingleLine,
-                        label = stringResource(R.string.conversation_rename_hint),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    MiuixDialogActions(
-                        confirmText = stringResource(R.string.action_save),
-                        confirmEnabled = renameInputState.text.isNotBlank() && retainedRename != null,
-                        onCancel = { conversationRenameTarget = null },
-                        onConfirm = {
-                            retainedRename?.let { conversation ->
-                                agentState.renameConversation(conversation.id, renameInputState.text.toString())
-                            }
-                            conversationRenameTarget = null
-                        },
-                        modifier = Modifier.padding(top = 16.dp),
-                    )
+    var retainedDelete by remember { mutableStateOf<ConversationSummaryUi?>(null) }
+    conversationDeleteTarget?.let { retainedDelete = it }
+    val deleteMessage = stringResource(
+        if (retainedDelete?.isActiveRun == true) {
+            R.string.conversation_stop_and_delete_message
+        } else {
+            R.string.conversation_delete_message
+        },
+    )
+    val deleteConfirmText = stringResource(
+        if (retainedDelete?.isActiveRun == true) {
+            R.string.conversation_stop_and_delete
+        } else {
+            R.string.action_delete
+        },
+    )
+    GlassDialog(
+        show = conversationDeleteTarget != null,
+        backdrop = sceneBackdrop,
+        title = stringResource(R.string.conversation_delete_title),
+        summary = deleteMessage,
+        onDismissRequest = { conversationDeleteTarget = null },
+        onDismissFinished = { if (conversationDeleteTarget == null) retainedDelete = null },
+    ) {
+        DialogActions(
+            confirmText = deleteConfirmText,
+            destructive = true,
+            onCancel = { conversationDeleteTarget = null },
+            onConfirm = {
+                retainedDelete?.let { conversation ->
+                    if ((backStack.lastOrNull() as? AppRoute.Browser)?.sessionKey == conversation.id) {
+                        navigator.popToHome()
+                    }
+                    agentState.deleteConversation(conversation.id)
                 }
-            }
+                conversationDeleteTarget = null
+            },
+        )
+    }
 
-            var retainedDelete by remember { mutableStateOf<ConversationSummaryUi?>(null) }
-            conversationDeleteTarget?.let { retainedDelete = it }
-            val deleteMessage = stringResource(
-                if (retainedDelete?.isActiveRun == true) {
-                    R.string.conversation_stop_and_delete_message
-                } else {
-                    R.string.conversation_delete_message
-                },
+    var retainedDeleteMessage by remember { mutableStateOf<MessageMutationTarget?>(null) }
+    messageDeleteTarget?.let { retainedDeleteMessage = it }
+    val deleteMessageSummary = retainedDeleteMessage?.let { target ->
+        if (target.laterTurnCount == 0) {
+            stringResource(R.string.conversation_delete_message_body)
+        } else {
+            pluralStringResource(
+                R.plurals.conversation_delete_later_turns,
+                target.laterTurnCount,
+                target.laterTurnCount,
             )
-            val deleteConfirmText = stringResource(
-                if (retainedDelete?.isActiveRun == true) {
-                    R.string.conversation_stop_and_delete
-                } else {
-                    R.string.action_delete
-                },
-            )
-            GlassDialog(
-                show = conversationDeleteTarget != null,
-                backdrop = sceneBackdrop,
-                title = stringResource(R.string.conversation_delete_title),
-                summary = deleteMessage,
-                onDismissRequest = { conversationDeleteTarget = null },
-                onDismissFinished = { if (conversationDeleteTarget == null) retainedDelete = null },
-            ) {
-                MiuixDialogActions(
-                    confirmText = deleteConfirmText,
-                    destructive = true,
-                    onCancel = { conversationDeleteTarget = null },
-                    onConfirm = {
-                        retainedDelete?.let { conversation ->
-                            if ((backStack.lastOrNull() as? AppRoute.Browser)?.sessionKey == conversation.id) {
-                                navigator.popToHome()
-                            }
-                            agentState.deleteConversation(conversation.id)
-                        }
-                        conversationDeleteTarget = null
-                    },
-                )
-            }
-
-            var retainedDeleteMessage by remember { mutableStateOf<MessageMutationTarget?>(null) }
-            messageDeleteTarget?.let { retainedDeleteMessage = it }
-            val deleteMessageSummary = retainedDeleteMessage?.let { target ->
-                if (target.laterTurnCount == 0) {
-                    stringResource(R.string.conversation_delete_message_body)
-                } else {
-                    pluralStringResource(
-                        R.plurals.conversation_delete_later_turns,
-                        target.laterTurnCount,
-                        target.laterTurnCount,
-                    )
-                }
-            }
-            GlassDialog(
-                show = messageDeleteTarget != null,
-                backdrop = sceneBackdrop,
-                title = stringResource(R.string.conversation_delete_message_title),
-                summary = deleteMessageSummary,
-                onDismissRequest = { messageDeleteTarget = null },
-                onDismissFinished = { if (messageDeleteTarget == null) retainedDeleteMessage = null },
-            ) {
-                MiuixDialogActions(
-                    confirmText = stringResource(R.string.action_delete),
-                    destructive = true,
-                    onCancel = { messageDeleteTarget = null },
-                    onConfirm = {
-                        retainedDeleteMessage?.let { target ->
-                            agentState.deleteMessageTurn(target.messageId)
-                        }
-                        messageDeleteTarget = null
-                    },
-                )
-            }
-
-            var retainedRegenerate by remember { mutableStateOf<MessageMutationTarget?>(null) }
-            messageRegenerateTarget?.let { retainedRegenerate = it }
-            val regenerateSummary = retainedRegenerate?.let { target ->
-                if (target.laterTurnCount == 0) {
-                    stringResource(R.string.conversation_regenerate_current_turn)
-                } else {
-                    pluralStringResource(
-                        R.plurals.conversation_regenerate_later_turns,
-                        target.laterTurnCount,
-                        target.laterTurnCount,
-                    )
-                }
-            }
-            GlassDialog(
-                show = messageRegenerateTarget != null,
-                backdrop = sceneBackdrop,
-                title = stringResource(R.string.conversation_regenerate_title),
-                summary = regenerateSummary,
-                onDismissRequest = { messageRegenerateTarget = null },
-                onDismissFinished = { if (messageRegenerateTarget == null) retainedRegenerate = null },
-            ) {
-                MiuixDialogActions(
-                    confirmText = stringResource(R.string.action_regenerate),
-                    destructive = true,
-                    onCancel = { messageRegenerateTarget = null },
-                    onConfirm = {
-                        retainedRegenerate?.let { target ->
-                            agentState.regenerateMessage(target.messageId)
-                        }
-                        messageRegenerateTarget = null
-                    },
-                )
-            }
         }
+    }
+    GlassDialog(
+        show = messageDeleteTarget != null,
+        backdrop = sceneBackdrop,
+        title = stringResource(R.string.conversation_delete_message_title),
+        summary = deleteMessageSummary,
+        onDismissRequest = { messageDeleteTarget = null },
+        onDismissFinished = { if (messageDeleteTarget == null) retainedDeleteMessage = null },
+    ) {
+        DialogActions(
+            confirmText = stringResource(R.string.action_delete),
+            destructive = true,
+            onCancel = { messageDeleteTarget = null },
+            onConfirm = {
+                retainedDeleteMessage?.let { target ->
+                    agentState.deleteMessageTurn(target.messageId)
+                }
+                messageDeleteTarget = null
+            },
+        )
+    }
+
+    var retainedRegenerate by remember { mutableStateOf<MessageMutationTarget?>(null) }
+    messageRegenerateTarget?.let { retainedRegenerate = it }
+    val regenerateSummary = retainedRegenerate?.let { target ->
+        if (target.laterTurnCount == 0) {
+            stringResource(R.string.conversation_regenerate_current_turn)
+        } else {
+            pluralStringResource(
+                R.plurals.conversation_regenerate_later_turns,
+                target.laterTurnCount,
+                target.laterTurnCount,
+            )
+        }
+    }
+    GlassDialog(
+        show = messageRegenerateTarget != null,
+        backdrop = sceneBackdrop,
+        title = stringResource(R.string.conversation_regenerate_title),
+        summary = regenerateSummary,
+        onDismissRequest = { messageRegenerateTarget = null },
+        onDismissFinished = { if (messageRegenerateTarget == null) retainedRegenerate = null },
+    ) {
+        DialogActions(
+            confirmText = stringResource(R.string.action_regenerate),
+            destructive = true,
+            onCancel = { messageRegenerateTarget = null },
+            onConfirm = {
+                retainedRegenerate?.let { target ->
+                    agentState.regenerateMessage(target.messageId)
+                }
+                messageRegenerateTarget = null
+            },
+        )
     }
 }
 
