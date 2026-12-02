@@ -312,6 +312,11 @@ internal object CanvasControlCoordinator {
             }
             return
         }
+        if (busy.get()) {
+            // 有请求正在执行：不做过期对账，避免把正在建的画布判死。
+            publish(appContext, current.copy(updatedAt = System.currentTimeMillis()))
+            return
+        }
         when (current.state) {
             STATE_READY -> reconcileReady(appContext, current, snapshot, displayAlive)
             STATE_CREATING, STATE_RELEASING, STATE_BUSY -> {
