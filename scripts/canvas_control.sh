@@ -1,8 +1,9 @@
 #!/system/bin/sh
-# Eta 外部画布调用示例（v4.0.3+）
+# Eta 外部画布调用示例（v4.0.4+，schema v2）
 #
 # 用法（必须 root）：
 #   su -c 'sh /sdcard/eta/打卡/canvas_control.sh launch com.alibaba.android.rimet'
+#   su -c 'sh /sdcard/eta/打卡/canvas_control.sh replace com.coloros.calculator'
 #   su -c 'sh /sdcard/eta/打卡/canvas_control.sh status'
 #   su -c 'sh /sdcard/eta/打卡/canvas_control.sh release'
 #
@@ -18,7 +19,7 @@ STATE="/sdcard/Android/data/io.github.mangi.eta/files/canvas_state.json"
 WAIT="${ETD_WAIT:-15}"
 
 usage() {
-  echo "usage: $0 {launch <package> [activity] | release | status}" >&2
+  echo "usage: $0 {launch <package> [activity] | replace <package> [activity] | release | status}" >&2
   exit 2
 }
 
@@ -32,7 +33,20 @@ send() {
   am broadcast -n "$COMPONENT" "$@" >/dev/null 2>&1
 }
 
-# 轮询到终态；输出 state / display_id / error_code
+print_state() {
+  echo "state=$(field state)"
+  echo "display_id=$(field display_id)"
+  echo "display_token=$(field display_token)"
+  echo "display_state=$(field display_state)"
+  echo "package=$(field package)"
+  echo "app_alive=$(field app_alive)"
+  echo "warning=$(field warning)"
+  echo "generation=$(field generation)"
+  echo "error_code=$(field error_code)"
+  echo "error_message=$(field error_message)"
+}
+
+# 轮询到终态；输出 state / display_id / display_token / error_code 等
 wait_terminal() {
   i=0
   while [ "$i" -lt $((WAIT * 2)) ]; do
@@ -43,11 +57,7 @@ wait_terminal() {
     i=$((i + 1))
     sleep 0.5
   done
-  echo "state=$(field state)"
-  echo "display_id=$(field display_id)"
-  echo "package=$(field package)"
-  echo "error_code=$(field error_code)"
-  echo "error_message=$(field error_message)"
+  print_state
 }
 
 cmd="${1:-}"
@@ -55,15 +65,20 @@ cmd="${1:-}"
 shift 2>/dev/null || true
 
 case "$cmd" in
-  launch)
+  launch|replace)
     pkg="${1:-}"
     act="${2:-}"
     [ -n "$pkg" ] || usage
     rid="${ETD_REQUEST_ID:-punch-$(date +%H%M%S)}"
-    if [ -n "$act" ]; then
-      send -a "$ACTION_PREFIX.CANVAS_LAUNCH" --es package "$pkg" --es activity "$act" --es request_id "$rid"
+    if [ "$cmd" = "replace" ]; then
+      action="$ACTION_PREFIX.CANVAS_REPLACE"
     else
-      send -a "$ACTION_PREFIX.CANVAS_LAUNCH" --es package "$pkg" --es request_id "$rid"
+      action="$ACTION_PREFIX.CANVAS_LAUNCH"
+    fi
+    if [ -n "$act" ]; then
+      send -a "$action" --es package "$pkg" --es activity "$act" --es request_id "$rid"
+    else
+      send -a "$action" --es package "$pkg" --es request_id "$rid"
     fi
     wait_terminal
     ;;
@@ -74,11 +89,8 @@ case "$cmd" in
     ;;
   status)
     send -a "$ACTION_PREFIX.CANVAS_STATUS"
-    sleep 0.3
-    echo "state=$(field state)"
-    echo "display_id=$(field display_id)"
-    echo "package=$(field package)"
-    echo "error_code=$(field error_code)"
+    sleep 0.5
+    print_state
     ;;
   *)
     usage
