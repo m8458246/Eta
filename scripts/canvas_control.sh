@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Eta 外部画布调用示例（v4.0.2+）
+# Eta 外部画布调用示例（v4.0.3+）
 #
 # 用法（必须 root）：
 #   su -c 'sh /sdcard/eta/打卡/canvas_control.sh launch com.alibaba.android.rimet'
