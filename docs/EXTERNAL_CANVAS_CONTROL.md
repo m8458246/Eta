@@ -1,6 +1,6 @@
 # 外部调用入口（虚拟画布托管）
 
-> 适用版本：Eta Fork `v4.0.4`（`versionCode 2026120203`）及以上；状态文件 schema v2。
+> 适用版本：Eta Fork `v4.0.5`（`versionCode 2026120204`）及以上；状态文件 schema v2。
 > 目标：让 root shell / 脚本（Auto.js、侧键命令）把应用拉到后台虚拟画布上，全程不动用户主屏。
 
 ## 1. 组件

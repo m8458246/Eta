@@ -28,7 +28,7 @@ internal object CanvasDisplayProbe {
     /**
      * 从 `dumpsys SurfaceFlinger --display-id` 输出中取出虚拟画布的 token。
      *
-     * 优先级：命中画布名 → 命中 `virtual display` → 唯一的非物理行。多义时返回 null，避免给错 token。
+     * 优先级：命中画布名 → 唯一的非物理候选行。多义时返回 null，避免给错 token。
      */
     fun parseDisplayToken(dump: String, displayName: String = CanvasRoutingPolicy.VIRTUAL_DISPLAY_NAME): String? {
         val candidates = dump.lineSequence()
@@ -46,8 +46,8 @@ internal object CanvasDisplayProbe {
         if (candidates.isEmpty()) return null
         val virtualLines = candidates.filterNot { it.physical }
         virtualLines.firstOrNull { it.line.contains(displayName, ignoreCase = true) }?.let { return it.token }
-        virtualLines.firstOrNull { it.line.contains("virtual", ignoreCase = true) }?.let { return it.token }
-        return virtualLines.singleOrNull()?.token
+        // 没有名称命中时只接受唯一候选；多个虚拟屏无法区分，宁可返回 null 也不给错 token。
+        return virtualLines.map { it.token }.distinct().singleOrNull()
     }
 
     /** 十六进制 token 统一转成十进制字符串，调用方按字符串保存不会丢精度。 */
