@@ -10,6 +10,8 @@
     <string name="tool_present_to_user">Present to main screen</string>
     <string name="tool_present_to_user_description">Seamlessly hand off the prepared virtual display page to the physical main screen.</string>
     <string name="settings_virtual_display_title">Background virtual display</string>
+    <string name="settings_canvas_control_title">External canvas control</string>
+    <string name="settings_canvas_control_summary">Allow root shell to launch apps onto the background virtual display via explicit broadcast. Off by default.</string>
     <string name="overlay_virtual_canvas_auto">Background canvas</string>
     <string name="overlay_virtual_canvas_takeover">Manual control</string>
     <string name="overlay_virtual_takeover">Take over</string>

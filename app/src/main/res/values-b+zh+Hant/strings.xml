@@ -10,6 +10,8 @@
   <string name="tool_present_to_user">呈現到主畫面</string>
   <string name="tool_present_to_user_description">將背景虛擬螢幕中已準備就緒的頁面無縫移交至實體主畫面。</string>
   <string name="settings_virtual_display_title">背景虛擬螢幕執行</string>
+  <string name="settings_canvas_control_title">外部畫布呼叫入口</string>
+  <string name="settings_canvas_control_summary">允許 root shell 透過顯式廣播把應用程式拉到背景虛擬螢幕；預設關閉。</string>
   <string name="overlay_virtual_canvas_auto">背景畫布</string>
   <string name="overlay_virtual_canvas_takeover">手動接管中</string>
   <string name="overlay_virtual_takeover">接管</string>

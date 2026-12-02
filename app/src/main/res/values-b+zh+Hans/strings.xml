@@ -10,6 +10,8 @@
   <string name="tool_present_to_user">呈现到主屏</string>
   <string name="tool_present_to_user_description">将后台虚拟屏中已准备就绪的页面无缝移交到物理主屏前台。</string>
   <string name="settings_virtual_display_title">后台虚拟屏执行</string>
+  <string name="settings_canvas_control_title">外部画布调用入口</string>
+  <string name="settings_canvas_control_summary">允许 root shell 通过显式广播把应用拉到后台虚拟屏；默认关闭。</string>
   <string name="overlay_virtual_canvas_auto">后台画布</string>
   <string name="overlay_virtual_canvas_takeover">手动接管中</string>
   <string name="overlay_virtual_takeover">接管</string>

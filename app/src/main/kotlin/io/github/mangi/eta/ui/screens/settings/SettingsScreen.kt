@@ -599,6 +599,15 @@ private fun SettingsPageContent(
                     icon = Icons.Rounded.PictureInPictureAlt,
                     history = enhancementHistory,
                 )
+                SwitchPref(
+                    context = context,
+                    prefs = agentPrefs,
+                    title = stringResource(R.string.settings_canvas_control_title),
+                    summary = stringResource(R.string.settings_canvas_control_summary),
+                    key = Prefs.Keys.CANVAS_CONTROL_ENABLED,
+                    icon = Icons.Rounded.Code,
+                    history = enhancementHistory,
+                )
                 ArrowPreference(
                     title = stringResource(R.string.ui_linux_tool_environment_314d22),
                     startAction = { SettingsIcon(Icons.Rounded.Inventory2) },

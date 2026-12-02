@@ -43,6 +43,11 @@
 
     <uses-permission android:name="io.github.mangi.eta.permission.CONTROL_ACCESSIBILITY_PROTECTION" />
 
+    <!-- 外部调用入口：仅同签名应用与 root/shell(uid 0) 能发送显式广播。 -->
+    <permission
+        android:name="io.github.mangi.eta.permission.CONTROL_CANVAS"
+        android:protectionLevel="signature" />
+
     <queries>
         <package android:name="com.google.android.googlequicksearchbox" />
         <intent>
@@ -198,6 +203,11 @@
         <receiver
             android:name=".agent.scheduler.ScheduledTaskAlarmReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".agent.virtualdisplay.CanvasControlReceiver"
+            android:exported="true"
+            android:permission="io.github.mangi.eta.permission.CONTROL_CANVAS" />
 
         <receiver
             android:name=".agent.scheduler.ScheduledTaskSystemReceiver"
