@@ -1,5 +1,6 @@
 package io.github.mangi.eta.agent.virtualdisplay
 
+import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,21 +12,22 @@ import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.core.AndroidAgentLogger
 import io.github.mangi.eta.core.safeLogType
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 
 /**
- * 外部调用入口的调度中枢：广播只做参数解析与入队，耗时工作全部在后台线程完成。
+ * 外部调用入口的调度中枢（多会话）。
  *
- * 设计约束（与内部 GUI 工具、定时任务完全解耦）：
- * - 只调用 [VirtualDisplayController] 既有链路，不复制建屏逻辑；
- * - 单会话串行化：会话级冲突（画布被别的应用占用）回 `FAILED` + `BUSY`，换包必须显式 `CANVAS_REPLACE`；
- * - 结果写状态文件（先写 `.tmp` 再 rename），调用方轮询该文件；
- * - 每次广播入口先写 `last_seen_*` 心跳，再写业务状态，调用方据此区分「没送达」与「还没做完」；
- * - 不做周期轮询：每次广播入口做一次状态对账，进程重启或异常中断后的残留状态在下次交互时回到 IDLE。
+ * 设计约束（与内部 GUI 工具、定时任务、[VirtualDisplayController] 完全解耦）：
+ * - 每块画布由 [CanvasSessionHost] 独立承载，一个会话一块 display、一个 `app_process`；
+ * - 不传 `session` 时用 `default`，行为与 v2 完全一致；
+ * - 会话级冲突（同一会话被别的应用占用）回 `FAILED` + `BUSY`，换包必须显式 `CANVAS_REPLACE`；
+ * - 结果写状态文件（先写 `.tmp` 再 rename），`sessions` 与顶层 `default` 镜像在同一次写入里更新；
+ * - 每次广播入口先写 `last_seen_*` 心跳，再写业务状态；
+ * - 不做周期轮询：每次广播入口做一次状态对账。
  */
 internal object CanvasControlCoordinator {
 
@@ -33,15 +35,20 @@ internal object CanvasControlCoordinator {
     const val ACTION_RELEASE = "io.github.mangi.eta.action.CANVAS_RELEASE"
     const val ACTION_STATUS = "io.github.mangi.eta.action.CANVAS_STATUS"
     const val ACTION_REPLACE = "io.github.mangi.eta.action.CANVAS_REPLACE"
+    const val ACTION_LIST = "io.github.mangi.eta.action.CANVAS_LIST"
+    const val ACTION_RELEASE_ALL = "io.github.mangi.eta.action.CANVAS_RELEASE_ALL"
 
     const val EXTRA_PACKAGE = "package"
     const val EXTRA_ACTIVITY = "activity"
     const val EXTRA_REQUEST_ID = "request_id"
+    const val EXTRA_SESSION = "session"
 
     const val ACTION_NAME_LAUNCH = "CANVAS_LAUNCH"
     const val ACTION_NAME_RELEASE = "CANVAS_RELEASE"
     const val ACTION_NAME_STATUS = "CANVAS_STATUS"
     const val ACTION_NAME_REPLACE = "CANVAS_REPLACE"
+    const val ACTION_NAME_LIST = "CANVAS_LIST"
+    const val ACTION_NAME_RELEASE_ALL = "CANVAS_RELEASE_ALL"
 
     const val STATE_IDLE = "IDLE"
     const val STATE_CREATING = "CREATING"
@@ -53,8 +60,11 @@ internal object CanvasControlCoordinator {
     const val WARNING_DISPLAY_DOZING = "DISPLAY_DOZING"
     const val WARNING_DISPLAY_OFF = "DISPLAY_OFF"
     const val WARNING_TOKEN_UNAVAILABLE = "DISPLAY_TOKEN_UNAVAILABLE"
+    const val WARNING_APP_NOT_RUNNING = "APP_NOT_RUNNING"
+    const val WARNING_DISPLAY_GONE = "DISPLAY_GONE"
 
-    const val SCHEMA_VERSION = 2
+    const val DEFAULT_SESSION = "default"
+    const val SCHEMA_VERSION = 3
 
     private const val STATE_FILE_NAME = "canvas_state.json"
     private const val OVERALL_TIMEOUT_MS = 25_000L
@@ -62,6 +72,13 @@ internal object CanvasControlCoordinator {
 
     /** 刚写完 READY 的宽限期内不做过期对账，避免启动瞬间的进程状态抖动误杀画布。 */
     private const val APP_ALIVE_GRACE_MS = 3_000L
+
+    /** FAILED 结果至少保留这么久，避免调用方还没读到就被对账覆盖。 */
+    private const val FAILED_GRACE_MS = 5_000L
+
+    private val SESSION_PATTERN = Regex("^[a-z0-9_-]{1,16}$")
+
+    private val stateLock = Any()
 
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "eta-canvas-control").apply { isDaemon = true }
@@ -72,25 +89,11 @@ internal object CanvasControlCoordinator {
         Thread(runnable, "eta-canvas-control-watchdog").apply { isDaemon = true }
     }
 
-    private val busy = AtomicBoolean(false)
+    /** 正在执行的会话 → request_id；存在即表示该会话忙。 */
+    private val inFlight = ConcurrentHashMap<String, String>()
 
     @Volatile
-    private var activePackageName: String? = null
-
-    @Volatile
-    private var timedOutRequestId: String? = null
-
-    @Volatile
-    private var generation: Int = 0
-
-    @Volatile
-    private var lastSeenRequestId: String? = null
-
-    @Volatile
-    private var lastSeenAction: String? = null
-
-    @Volatile
-    private var lastSeenAt: Long? = null
+    private var appContext: Context? = null
 
     fun stateFilePath(context: Context): String =
         stateFile(context.applicationContext)?.absolutePath.orEmpty()
@@ -103,290 +106,266 @@ internal object CanvasControlCoordinator {
 
     /** 接收器入口心跳：权限已由系统校验通过，这里只记录「收到了哪个请求」。 */
     fun markSeen(context: Context, actionName: String, requestId: String?) {
-        val appContext = context.applicationContext
-        lastSeenRequestId = requestId.normalized()
-        lastSeenAction = actionName
-        lastSeenAt = System.currentTimeMillis()
-        val current = read(appContext)
-        if (current == null) {
-            publish(appContext, CanvasControlState(state = STATE_IDLE))
-        } else {
-            publish(appContext, current)
+        attach(context)
+        synchronized(stateLock) {
+            val file = readFile(context)
+            writeFile(
+                context,
+                file.copy(
+                    lastSeenRequestId = requestId.normalized(),
+                    lastSeenAction = actionName,
+                    lastSeenAt = System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
         }
     }
 
-    /** 拉起：确保画布存在并在其上启动应用。立即返回，结果写入状态文件。 */
-    fun launch(context: Context, packageName: String?, activity: String?, requestId: String?) =
-        submitLaunch(context, packageName, activity, requestId, allowReplace = false)
+    fun launch(context: Context, session: String?, packageName: String?, activity: String?, requestId: String?) =
+        submitLaunch(context, session, packageName, activity, requestId, allowReplace = false)
 
-    /** 换包：显式把画布切到另一个应用，复用同一块画布（不重建 display）。 */
-    fun replace(context: Context, packageName: String?, activity: String?, requestId: String?) =
-        submitLaunch(context, packageName, activity, requestId, allowReplace = true)
+    fun replace(context: Context, session: String?, packageName: String?, activity: String?, requestId: String?) =
+        submitLaunch(context, session, packageName, activity, requestId, allowReplace = true)
 
-    private fun submitLaunch(
-        context: Context,
-        packageName: String?,
-        activity: String?,
-        requestId: String?,
-        allowReplace: Boolean,
-    ) {
-        val appContext = context.applicationContext
+    fun release(context: Context, session: String?, requestId: String?) {
+        attach(context)
+        val name = session.normalized() ?: DEFAULT_SESSION
         val request = requestId.normalized()
-        val target = packageName.normalized()
-        if (!isEnabled(appContext)) {
-            publish(
-                appContext,
-                CanvasControlState(
-                    state = STATE_FAILED,
-                    requestId = request,
-                    packageName = target,
-                    errorCode = "NOT_SUPPORTED",
-                    errorMessage = "虚拟屏或外部调用入口开关未开启",
-                ),
-            )
+        if (!isSessionValid(name)) {
+            publish(name, CanvasControlState(state = STATE_FAILED, session = name, errorCode = "SESSION_INVALID", errorMessage = "会话名需匹配 $SESSION_PATTERN"))
             return
         }
-        if (target == null) {
-            publish(
-                appContext,
-                CanvasControlState(
-                    state = STATE_FAILED,
-                    requestId = request,
-                    errorCode = "PACKAGE_NOT_FOUND",
-                    errorMessage = "缺少 package 参数",
-                ),
-            )
+        if (!isEnabled(context)) {
+            publish(name, CanvasControlState(state = STATE_FAILED, session = name, requestId = request, errorCode = "NOT_SUPPORTED", errorMessage = "虚拟屏或外部调用入口开关未开启"))
             return
         }
-        val occupant = currentOccupant()
-        if (!allowReplace && occupant != null && occupant != target) {
-            // 会话级冲突：画布已被别的应用占用，静默切包会让另一个调用方以为会话还在。
-            publish(
-                appContext,
-                CanvasControlState(
-                    state = STATE_FAILED,
-                    requestId = request,
-                    packageName = target,
-                    displayId = VirtualDisplayController.snapshots.value.displayId,
-                    errorCode = "BUSY",
-                    errorMessage = "画布已被 $occupant 占用；切换应用请调用 CANVAS_REPLACE",
-                ),
-            )
+        val hosted = CanvasSessionHost.find(name)
+        val recorded = readFile(context).sessions[name]
+        if (hosted == null && recorded == null) {
+            publish(name, CanvasControlState(state = STATE_FAILED, session = name, requestId = request, errorCode = "SESSION_NOT_FOUND", errorMessage = "会话 $name 不存在"))
             return
         }
-        if (!busy.compareAndSet(false, true)) {
-            publish(
-                appContext,
-                CanvasControlState(
-                    state = STATE_BUSY,
-                    requestId = request,
-                    packageName = target,
-                    errorCode = "BUSY",
-                    errorMessage = "已有画布操作在进行",
-                ),
-            )
+        if (inFlight.putIfAbsent(name, request ?: "") != null) {
+            publish(name, CanvasControlState(state = STATE_BUSY, session = name, requestId = request, errorCode = "BUSY", errorMessage = "会话 $name 有请求正在执行"))
             return
         }
         val startedAt = System.currentTimeMillis()
-        generation = nextGeneration(appContext)
-        activePackageName = target
-        timedOutRequestId = null
-        publish(
-            appContext,
-            CanvasControlState(
-                state = STATE_CREATING,
-                requestId = request,
-                packageName = target,
-                elapsedMs = 0L,
-            ),
-        )
-        val guard = scheduleTimeout(appContext, request)
+        val generation = nextGeneration(context, name)
+        val target = hosted?.packageName?.normalized() ?: recorded?.packageName?.normalized()
+        publish(name, CanvasControlState(state = STATE_RELEASING, session = name, generation = generation, requestId = request, packageName = target, displayId = hosted?.displayId, elapsedMs = 0L))
+        val guard = scheduleTimeout(name, request)
         worker.execute {
             try {
-                runLaunch(appContext, target, activity.normalized(), request, startedAt, allowReplace)
-            } catch (throwable: Throwable) {
-                AndroidAgentLogger.warn("Canvas control launch failed: type=${throwable.safeLogType()}")
-                fail(appContext, request, target, "APP_LAUNCH_FAILED", "画布启动异常：${throwable.safeLogType()}")
-            } finally {
-                guard.cancel(false)
-                busy.set(false)
-                activePackageName = null
-            }
-        }
-    }
-
-    /** 释放：停应用、销毁画布、回到 IDLE。 */
-    fun release(context: Context, requestId: String?) {
-        val appContext = context.applicationContext
-        val request = requestId.normalized()
-        if (!isEnabled(appContext)) {
-            publish(
-                appContext,
-                CanvasControlState(
-                    state = STATE_FAILED,
-                    requestId = request,
-                    errorCode = "NOT_SUPPORTED",
-                    errorMessage = "虚拟屏或外部调用入口开关未开启",
-                ),
-            )
-            return
-        }
-        if (!busy.compareAndSet(false, true)) {
-            publish(
-                appContext,
-                CanvasControlState(
-                    state = STATE_BUSY,
-                    requestId = request,
-                    errorCode = "BUSY",
-                    errorMessage = "已有画布操作在进行",
-                ),
-            )
-            return
-        }
-        val startedAt = System.currentTimeMillis()
-        generation = nextGeneration(appContext)
-        val snapshot = VirtualDisplayController.snapshots.value
-        val target = snapshot.packageName.normalized() ?: activePackageName
-        publish(
-            appContext,
-            CanvasControlState(
-                state = STATE_RELEASING,
-                requestId = request,
-                packageName = target,
-                displayId = snapshot.displayId.takeIf { CanvasRoutingPolicy.isVirtualDisplay(it) },
-                elapsedMs = 0L,
-            ),
-        )
-        val guard = scheduleTimeout(appContext, request)
-        worker.execute {
-            try {
-                if (target != null) forceStop(appContext, target)
-                VirtualDisplayController.release(appContext) { RootAccess.isGranted }
+                if (target != null) forceStop(context, target)
+                CanvasSessionHost.close(name)
                 publish(
-                    appContext,
+                    name,
                     CanvasControlState(
                         state = STATE_IDLE,
+                        session = name,
+                        generation = generation,
                         requestId = request,
                         elapsedMs = System.currentTimeMillis() - startedAt,
                     ),
                 )
             } catch (throwable: Throwable) {
-                AndroidAgentLogger.warn("Canvas control release failed: type=${throwable.safeLogType()}")
+                AndroidAgentLogger.warn("Canvas session release failed: type=${throwable.safeLogType()}")
                 publish(
-                    appContext,
+                    name,
                     CanvasControlState(
                         state = STATE_IDLE,
+                        session = name,
+                        generation = generation,
                         requestId = request,
                         elapsedMs = System.currentTimeMillis() - startedAt,
-                        errorCode = "TIMEOUT",
-                        errorMessage = "释放过程异常：${throwable.safeLogType()}",
+                        warning = "RELEASE_FAILED",
                     ),
                 )
             } finally {
                 guard.cancel(false)
-                busy.set(false)
-                activePackageName = null
+                inFlight.remove(name)
             }
         }
     }
 
-    /** 状态刷新：同步做一次对账，不触发建屏/启动；缺 token 时异步补齐。 */
-    fun status(context: Context) {
-        val appContext = context.applicationContext
-        val snapshot = VirtualDisplayController.snapshots.value
-        val displayAlive = snapshot.active && CanvasRoutingPolicy.isVirtualDisplay(snapshot.displayId)
-        val current = read(appContext)
-        if (current == null) {
-            if (displayAlive) {
-                publish(
-                    appContext,
-                    CanvasControlState(
-                        state = STATE_READY,
-                        packageName = snapshot.packageName.normalized(),
-                        displayId = snapshot.displayId,
-                        appAlive = true,
-                    ),
-                )
-            } else {
-                publish(appContext, CanvasControlState(state = STATE_IDLE))
-            }
-            return
+    fun releaseAll(context: Context, requestId: String?) {
+        attach(context)
+        val request = requestId.normalized()
+        CanvasSessionHost.closeAll()
+        synchronized(stateLock) {
+            val file = readFile(context)
+            writeFile(
+                context,
+                file.copy(
+                    sessions = emptyMap(),
+                    lastSeenRequestId = request ?: file.lastSeenRequestId,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
         }
-        if (busy.get()) {
-            // 有请求正在执行：不做过期对账，避免把正在建的画布判死。
-            publish(appContext, current.copy(updatedAt = System.currentTimeMillis()))
-            return
-        }
-        when (current.state) {
-            STATE_READY -> reconcileReady(appContext, current, snapshot, displayAlive)
-            STATE_CREATING, STATE_RELEASING, STATE_BUSY -> {
-                if (busy.get()) {
-                    publish(appContext, current)
-                } else {
-                    publish(appContext, CanvasControlState(state = STATE_IDLE, requestId = current.requestId))
-                }
-            }
-            else -> publish(appContext, current)
-        }
+        AndroidAgentLogger.info("Canvas sessions released all")
     }
 
-    private fun reconcileReady(
-        context: Context,
-        current: CanvasControlState,
-        snapshot: VirtualDisplaySnapshot,
-        displayAlive: Boolean,
-    ) {
-        val matches = displayAlive && (current.displayId == null || current.displayId == snapshot.displayId)
-        if (!matches) {
-            // 看门狗：状态声称 READY 但画布已不存在 → 强制回到 IDLE。
-            publish(context, CanvasControlState(state = STATE_IDLE, requestId = current.requestId))
+    /** 状态刷新：对账全部（或指定）会话，不触发建屏/启动。 */
+    fun status(context: Context, session: String?) {
+        attach(context)
+        CanvasSessionHost.pruneDead(context)
+        val file = readFile(context)
+        val targets = session.normalized()?.let { listOf(it) }
+            ?: (file.sessions.keys + CanvasSessionHost.names()).distinct()
+        targets.forEach { reconcileSession(context, it) }
+    }
+
+    private fun reconcileSession(context: Context, session: String) {
+        val hosted = CanvasSessionHost.find(session)
+        val current = readFile(context).sessions[session]
+        if (hosted == null) {
+            when (current?.state) {
+                STATE_READY, STATE_CREATING, STATE_RELEASING, STATE_BUSY ->
+                    publish(
+                        session,
+                        CanvasControlState(
+                            state = STATE_IDLE,
+                            session = session,
+                            generation = current?.generation ?: 0,
+                            requestId = current?.requestId,
+                            warning = WARNING_DISPLAY_GONE,
+                        ),
+                    )
+                else -> Unit
+            }
             return
         }
-        val target = snapshot.packageName.normalized() ?: current.packageName
-        val graceOver = System.currentTimeMillis() - current.updatedAt > APP_ALIVE_GRACE_MS
+        if (inFlight.containsKey(session)) return
+        if (current?.state == STATE_FAILED && System.currentTimeMillis() - current.updatedAt < FAILED_GRACE_MS) return
+        val target = hosted.packageName.normalized() ?: current?.packageName
+        val graceOver = current == null || System.currentTimeMillis() - current.updatedAt > APP_ALIVE_GRACE_MS
         val alive = if (target != null && graceOver) CanvasDisplayProbe.isAppAlive(context, target) else null
         if (alive == false) {
-            // 画布还在但目标应用已经没了：回收画布，避免调用方对着空画布操作。
-            VirtualDisplayController.release(context) { RootAccess.isGranted }
+            CanvasSessionHost.close(session)
             publish(
-                context,
+                session,
                 CanvasControlState(
                     state = STATE_IDLE,
-                    requestId = current.requestId,
-                    warning = "APP_NOT_RUNNING",
+                    session = session,
+                    generation = current?.generation ?: 0,
+                    requestId = current?.requestId,
+                    warning = WARNING_APP_NOT_RUNNING,
                 ),
             )
             return
         }
-        val displayId = snapshot.displayId
-        val token = current.displayToken ?: CanvasDisplayProbe.surfaceFlingerDisplayToken(context)
-        val displayState = CanvasDisplayProbe.displayState(context, displayId)
+        val displayState = CanvasDisplayProbe.displayState(context, hosted.displayId)
+        val token = current?.displayToken ?: CanvasDisplayProbe.displayTokenForName(context, hosted.displayName)
         publish(
-            context,
-            current.copy(
-                packageName = target ?: current.packageName,
-                displayId = displayId,
+            session,
+            CanvasControlState(
+                state = STATE_READY,
+                session = session,
+                generation = current?.generation ?: 0,
+                requestId = current?.requestId,
+                packageName = target,
+                displayId = hosted.displayId,
                 displayToken = token,
                 displayState = displayState,
-                appAlive = alive ?: current.appAlive,
+                appAlive = alive ?: current?.appAlive ?: true,
                 warning = warningFor(displayState, token),
+                elapsedMs = current?.elapsedMs,
                 updatedAt = System.currentTimeMillis(),
             ),
         )
     }
 
+    private fun submitLaunch(
+        context: Context,
+        sessionName: String?,
+        packageName: String?,
+        activity: String?,
+        requestId: String?,
+        allowReplace: Boolean,
+    ) {
+        attach(context)
+        val session = sessionName.normalized() ?: DEFAULT_SESSION
+        val request = requestId.normalized()
+        val target = packageName.normalized()
+        if (!isSessionValid(session)) {
+            publish(session, CanvasControlState(state = STATE_FAILED, session = session, requestId = request, errorCode = "SESSION_INVALID", errorMessage = "会话名需匹配 $SESSION_PATTERN"))
+            return
+        }
+        if (!isEnabled(context)) {
+            publish(session, CanvasControlState(state = STATE_FAILED, session = session, requestId = request, packageName = target, errorCode = "NOT_SUPPORTED", errorMessage = "虚拟屏或外部调用入口开关未开启"))
+            return
+        }
+        if (target == null) {
+            publish(session, CanvasControlState(state = STATE_FAILED, session = session, requestId = request, errorCode = "PACKAGE_NOT_FOUND", errorMessage = "缺少 package 参数"))
+            return
+        }
+        val occupant = CanvasSessionHost.find(session)?.packageName?.normalized()
+        if (!allowReplace && occupant != null && occupant != target) {
+            publish(
+                session,
+                CanvasControlState(
+                    state = STATE_FAILED,
+                    session = session,
+                    requestId = request,
+                    packageName = target,
+                    displayId = CanvasSessionHost.find(session)?.displayId,
+                    errorCode = "BUSY",
+                    errorMessage = "会话 $session 已被 $occupant 占用；切换应用请调用 CANVAS_REPLACE",
+                ),
+            )
+            return
+        }
+        val creating = CanvasSessionHost.find(session) == null
+        if (creating && CanvasSessionHost.count() >= CanvasSessionHost.MAX_SESSIONS) {
+            publish(session, CanvasControlState(state = STATE_FAILED, session = session, requestId = request, packageName = target, errorCode = "SESSION_LIMIT", errorMessage = "会话数已达上限 ${CanvasSessionHost.MAX_SESSIONS}，请先释放不用的会话"))
+            return
+        }
+        if (inFlight.putIfAbsent(session, request ?: "") != null) {
+            publish(session, CanvasControlState(state = STATE_BUSY, session = session, requestId = request, packageName = target, errorCode = "BUSY", errorMessage = "会话 $session 有请求正在执行"))
+            return
+        }
+        val startedAt = System.currentTimeMillis()
+        val generation = nextGeneration(context, session)
+        publish(
+            session,
+            CanvasControlState(
+                state = STATE_CREATING,
+                session = session,
+                generation = generation,
+                requestId = request,
+                packageName = target,
+                elapsedMs = 0L,
+            ),
+        )
+        val guard = scheduleTimeout(session, request)
+        worker.execute {
+            try {
+                runLaunch(context, session, target, activity.normalized(), request, startedAt, generation, allowReplace)
+            } catch (throwable: Throwable) {
+                AndroidAgentLogger.warn("Canvas session launch failed: type=${throwable.safeLogType()}")
+                fail(session, request, target, generation, "APP_LAUNCH_FAILED", "画布启动异常：${throwable.safeLogType()}")
+            } finally {
+                guard.cancel(false)
+                inFlight.remove(session)
+            }
+        }
+    }
+
     private fun runLaunch(
         context: Context,
+        session: String,
         packageName: String,
         activity: String?,
         requestId: String?,
         startedAt: Long,
+        generation: Int,
         allowReplace: Boolean,
     ) {
         val packageManager = context.packageManager
         val applicationInfo = runCatching { packageManager.getApplicationInfo(packageName, 0) }.getOrNull()
         if (applicationInfo == null) {
-            fail(context, requestId, packageName, "PACKAGE_NOT_FOUND", "包名不存在或未安装：$packageName")
+            fail(session, requestId, packageName, generation, "PACKAGE_NOT_FOUND", "包名不存在或未安装：$packageName")
             return
         }
         val appName = runCatching { packageManager.getApplicationLabel(applicationInfo).toString() }
@@ -395,79 +374,75 @@ internal object CanvasControlCoordinator {
             .orEmpty()
             .ifBlank { packageName }
 
-        val current = VirtualDisplayController.snapshots.value
-        val displayAlive = current.active && CanvasRoutingPolicy.isVirtualDisplay(current.displayId)
-        if (displayAlive && current.packageName == packageName) {
-            // 幂等：同一应用已在画布上且进程还活着，直接回 READY，不重建画布。
-            if (CanvasDisplayProbe.isAppAlive(context, packageName) != false) {
-                ready(context, requestId, packageName, current.displayId, startedAt)
-                return
-            }
-        }
-
-        if (!ensureRoot(context)) {
-            fail(context, requestId, packageName, "ROOT_UNAVAILABLE", "创建画布所需的 Root 通道不可用")
+        val existing = CanvasSessionHost.find(session)
+        if (existing != null && existing.packageName == packageName && existing.isAlive &&
+            CanvasDisplayProbe.isAppAlive(context, packageName) != false
+        ) {
+            // 幂等：同一应用已在该会话的画布上且进程还活着，直接回 READY。
+            ready(context, session, requestId, packageName, existing.displayId, startedAt, generation)
             return
         }
-        val displayId = VirtualDisplayController.ensureVirtualDisplay(context) { RootAccess.isGranted }
-        if (displayId == null) {
-            fail(context, requestId, packageName, "DISPLAY_CREATE_FAILED", "虚拟屏创建失败")
+        if (!ensureRoot(context)) {
+            fail(session, requestId, packageName, generation, "ROOT_UNAVAILABLE", "创建画布所需的 Root 通道不可用")
+            return
+        }
+        val hosted = existing ?: CanvasSessionHost.create(context, session, packageName, appName)
+        if (hosted == null) {
+            fail(session, requestId, packageName, generation, "DISPLAY_CREATE_FAILED", "虚拟屏创建失败")
             return
         }
         publish(
-            context,
+            session,
             CanvasControlState(
                 state = STATE_CREATING,
+                session = session,
+                generation = generation,
                 requestId = requestId,
                 packageName = packageName,
-                displayId = displayId,
+                displayId = hosted.displayId,
                 elapsedMs = System.currentTimeMillis() - startedAt,
             ),
         )
         val launchIntent = resolveLaunchIntent(packageManager, packageName, activity)
         if (launchIntent == null) {
-            VirtualDisplayController.release(context) { RootAccess.isGranted }
-            fail(context, requestId, packageName, "APP_LAUNCH_FAILED", "应用没有可启动的入口：$packageName")
+            CanvasSessionHost.close(session)
+            fail(session, requestId, packageName, generation, "APP_LAUNCH_FAILED", "应用没有可启动的入口：$packageName")
             return
         }
-        val previous = current.packageName.normalized()
+        val previous = existing?.packageName?.normalized()
         if (allowReplace && previous != null && previous != packageName) {
             // 显式换包：清掉上一块画布上的应用，避免两个前台任务叠在一起。
             forceStop(context, previous)
         }
-        val launchedDisplayId = VirtualDisplayController.launchAppOnVirtualDisplay(
-            context = context,
-            packageName = packageName,
-            appName = appName,
-            launchIntent = launchIntent,
-            rootAvailable = { RootAccess.isGranted },
-        )
-        if (launchedDisplayId == null) {
-            VirtualDisplayController.release(context) { RootAccess.isGranted }
-            fail(context, requestId, packageName, "APP_LAUNCH_FAILED", "应用未能启动到虚拟屏：$packageName")
+        if (!launchOnDisplay(context, hosted.displayId, launchIntent)) {
+            CanvasSessionHost.close(session)
+            fail(session, requestId, packageName, generation, "APP_LAUNCH_FAILED", "应用未能启动到虚拟屏：$packageName")
             return
         }
-        if (timedOutRequestId != null && timedOutRequestId == requestId) {
-            // 兜底超时已对外宣布失败，这里不再覆盖成 READY。
-            return
-        }
-        ready(context, requestId, packageName, launchedDisplayId, startedAt)
-        AndroidAgentLogger.info("Canvas control ready: displayId=$launchedDisplayId package=$packageName")
+        hosted.packageName = packageName
+        hosted.appName = appName
+        ready(context, session, requestId, packageName, hosted.displayId, startedAt, generation)
+        AndroidAgentLogger.info("Canvas session ready: session=$session displayId=${hosted.displayId} package=$packageName")
     }
 
     private fun ready(
         context: Context,
+        session: String,
         requestId: String?,
         packageName: String,
         displayId: Int,
         startedAt: Long,
+        generation: Int,
     ) {
-        val token = CanvasDisplayProbe.surfaceFlingerDisplayToken(context)
+        val displayName = CanvasSessionHost.displayNameFor(session)
+        val token = CanvasDisplayProbe.displayTokenForName(context, displayName)
         val displayState = CanvasDisplayProbe.displayState(context, displayId)
         publish(
-            context,
+            session,
             CanvasControlState(
                 state = STATE_READY,
+                session = session,
+                generation = generation,
                 requestId = requestId,
                 packageName = packageName,
                 displayId = displayId,
@@ -487,56 +462,78 @@ internal object CanvasControlCoordinator {
         else -> null
     }
 
-    /** 当前画布上占用的包名；画布不存在时返回 null。 */
-    private fun currentOccupant(): String? {
-        val snapshot = VirtualDisplayController.snapshots.value
-        if (!snapshot.active || !CanvasRoutingPolicy.isVirtualDisplay(snapshot.displayId)) return null
-        return snapshot.packageName.normalized()
+    private fun launchOnDisplay(context: Context, displayId: Int, launchIntent: Intent): Boolean {
+        if (RootAccess.isGranted) {
+            val userId = DeviceToolContract.appUserId(context)
+            val component = launchIntent.component?.flattenToShortString()
+            if (!component.isNullOrBlank()) {
+                val executor = BoundedRootCommandExecutor(AndroidAgentLogger, rootAvailable = { RootAccess.isGranted })
+                val ok = try {
+                    executor.execute(
+                        "am start --user $userId --display $displayId -n ${DeviceToolContract.quote(component)}",
+                        timeoutMillis = 6_000L,
+                    ).exitCode == 0
+                } finally {
+                    executor.close()
+                }
+                if (ok) return true
+            }
+        }
+        return runCatching {
+            val intent = Intent(launchIntent).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            }
+            val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+            context.startActivity(intent, options.toBundle())
+            true
+        }.getOrDefault(false)
     }
 
-    private fun nextGeneration(context: Context): Int {
-        val previous = read(context)?.generation ?: 0
+    private fun nextGeneration(context: Context, session: String): Int {
+        val previous = readFile(context).sessions[session]?.generation ?: 0
         return if (previous < Int.MAX_VALUE) previous + 1 else previous
     }
 
-    private fun scheduleTimeout(context: Context, requestId: String?): ScheduledFuture<*> =
+    private fun scheduleTimeout(session: String, requestId: String?): ScheduledFuture<*> =
         watchdog.schedule({
-            if (busy.get()) {
-                timedOutRequestId = requestId
-                AndroidAgentLogger.warn("Canvas control timeout: request=$requestId")
-                VirtualDisplayController.release(context) { RootAccess.isGranted }
+            if (inFlight.containsKey(session)) {
+                AndroidAgentLogger.warn("Canvas session timeout: session=$session request=$requestId")
+                CanvasSessionHost.close(session)
                 publish(
-                    context,
+                    session,
                     CanvasControlState(
                         state = STATE_FAILED,
+                        session = session,
                         requestId = requestId,
-                        packageName = activePackageName,
                         errorCode = "TIMEOUT",
                         errorMessage = "画布操作超过 ${OVERALL_TIMEOUT_MS / 1000} 秒未完成",
                     ),
                 )
-                busy.set(false)
+                inFlight.remove(session)
             }
         }, OVERALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
 
     private fun fail(
-        context: Context,
+        session: String,
         requestId: String?,
         packageName: String,
+        generation: Int,
         code: String,
         message: String,
     ) {
         publish(
-            context,
+            session,
             CanvasControlState(
                 state = STATE_FAILED,
+                session = session,
+                generation = generation,
                 requestId = requestId,
                 packageName = packageName,
                 errorCode = code,
                 errorMessage = message,
             ),
         )
-        AndroidAgentLogger.warn("Canvas control failed: code=$code package=$packageName")
+        AndroidAgentLogger.warn("Canvas session failed: session=$session code=$code package=$packageName")
     }
 
     private fun ensureRoot(context: Context): Boolean {
@@ -583,17 +580,21 @@ internal object CanvasControlCoordinator {
         }
     }
 
-    /** 统一出口：补齐 generation 与 last_seen 心跳，保证任何一次写入都带着「谁来过」。 */
-    private fun publish(context: Context, snapshot: CanvasControlState) {
-        writeState(
-            context,
-            snapshot.copy(
-                generation = snapshot.generation.takeIf { it > 0 } ?: generation,
-                lastSeenRequestId = snapshot.lastSeenRequestId ?: lastSeenRequestId,
-                lastSeenAction = snapshot.lastSeenAction ?: lastSeenAction,
-                lastSeenAt = snapshot.lastSeenAt ?: lastSeenAt,
-            ),
-        )
+    private fun attach(context: Context) {
+        if (appContext == null) appContext = context.applicationContext
+    }
+
+    internal fun isSessionValid(session: String): Boolean = SESSION_PATTERN.matches(session)
+
+    /** 单会话写入：与 `sessions` 顶层镜像在同一次原子写入里完成。 */
+    private fun publish(session: String, snapshot: CanvasControlState) {
+        val context = appContext ?: return
+        synchronized(stateLock) {
+            val file = readFile(context)
+            val sessions = LinkedHashMap(file.sessions)
+            sessions[session] = snapshot.copy(session = session, updatedAt = snapshot.updatedAt)
+            writeFile(context, file.copy(sessions = sessions, updatedAt = System.currentTimeMillis()))
+        }
     }
 
     private fun stateFile(context: Context): File? {
@@ -601,18 +602,18 @@ internal object CanvasControlCoordinator {
         return File(dir, STATE_FILE_NAME)
     }
 
-    private fun read(context: Context): CanvasControlState? = runCatching {
+    private fun readFile(context: Context): CanvasControlFile = runCatching {
         val file = stateFile(context)
-        if (file == null || !file.isFile) return null
-        CanvasControlState.fromJson(JSONObject(file.readText()))
-    }.getOrNull()
+        if (file == null || !file.isFile) return CanvasControlFile()
+        CanvasControlFile.fromJson(JSONObject(file.readText()))
+    }.getOrDefault(CanvasControlFile())
 
     /** 先写 `.tmp` 再 rename，避免调用方读到半截 JSON。 */
-    private fun writeState(context: Context, snapshot: CanvasControlState) {
+    private fun writeFile(context: Context, model: CanvasControlFile) {
         val file = stateFile(context) ?: return
         runCatching {
             file.parentFile?.mkdirs()
-            val payload = snapshot.toJson().toString()
+            val payload = model.toJson().toString()
             val tmp = File(file.parentFile, "$STATE_FILE_NAME.tmp")
             tmp.writeText(payload)
             if (!tmp.renameTo(file)) {
@@ -632,10 +633,10 @@ internal object CanvasControlCoordinator {
     private fun String?.normalized(): String? = this?.trim()?.takeIf { it.isNotBlank() }
 }
 
-/** 外部调用入口对外的状态契约（schema v2）；字段名与文档保持一致，只增不改。 */
+/** 单个会话对外的状态契约；字段名与文档保持一致，只增不改。 */
 internal data class CanvasControlState(
     val state: String,
-    val schemaVersion: Int = CanvasControlCoordinator.SCHEMA_VERSION,
+    val session: String? = null,
     val generation: Int = 0,
     val requestId: String? = null,
     val packageName: String? = null,
@@ -645,16 +646,13 @@ internal data class CanvasControlState(
     val appAlive: Boolean? = null,
     val warning: String? = null,
     val elapsedMs: Long? = null,
-    val lastSeenRequestId: String? = null,
-    val lastSeenAction: String? = null,
-    val lastSeenAt: Long? = null,
     val updatedAt: Long = System.currentTimeMillis(),
     val errorCode: String? = null,
     val errorMessage: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
-        .put("schema_version", schemaVersion)
         .put("state", state)
+        .put("session", session ?: JSONObject.NULL)
         .put("generation", generation)
         .put("request_id", requestId ?: JSONObject.NULL)
         .put("package", packageName ?: JSONObject.NULL)
@@ -664,9 +662,6 @@ internal data class CanvasControlState(
         .put("app_alive", appAlive ?: JSONObject.NULL)
         .put("warning", warning ?: JSONObject.NULL)
         .put("elapsed_ms", elapsedMs ?: JSONObject.NULL)
-        .put("last_seen_request_id", lastSeenRequestId ?: JSONObject.NULL)
-        .put("last_seen_action", lastSeenAction ?: JSONObject.NULL)
-        .put("last_seen_at", lastSeenAt ?: JSONObject.NULL)
         .put("updated_at", updatedAt)
         .put("error_code", errorCode ?: JSONObject.NULL)
         .put("error_message", errorMessage ?: JSONObject.NULL)
@@ -674,7 +669,7 @@ internal data class CanvasControlState(
     companion object {
         fun fromJson(json: JSONObject): CanvasControlState = CanvasControlState(
             state = json.optString("state").trim().ifBlank { CanvasControlCoordinator.STATE_IDLE },
-            schemaVersion = json.optInt("schema_version", CanvasControlCoordinator.SCHEMA_VERSION),
+            session = json.opt("session") as? String,
             generation = json.optInt("generation", 0),
             requestId = json.opt("request_id") as? String,
             packageName = json.opt("package") as? String,
@@ -684,12 +679,66 @@ internal data class CanvasControlState(
             appAlive = json.opt("app_alive") as? Boolean,
             warning = json.opt("warning") as? String,
             elapsedMs = (json.opt("elapsed_ms") as? Number)?.toLong(),
-            lastSeenRequestId = json.opt("last_seen_request_id") as? String,
-            lastSeenAction = json.opt("last_seen_action") as? String,
-            lastSeenAt = (json.opt("last_seen_at") as? Number)?.toLong(),
             updatedAt = json.optLong("updated_at", 0L),
             errorCode = json.opt("error_code") as? String,
             errorMessage = json.opt("error_message") as? String,
         )
+    }
+}
+
+/**
+ * 状态文件模型（schema v3）：`sessions` 是事实源，顶层字段是 `default` 会话的镜像，
+ * 保证不传 session 的老调用方零改动可读。
+ */
+internal data class CanvasControlFile(
+    val schemaVersion: Int = CanvasControlCoordinator.SCHEMA_VERSION,
+    val lastSeenRequestId: String? = null,
+    val lastSeenAction: String? = null,
+    val lastSeenAt: Long? = null,
+    val updatedAt: Long = 0L,
+    val sessions: Map<String, CanvasControlState> = emptyMap(),
+) {
+    fun toJson(): JSONObject {
+        val root = JSONObject()
+            .put("schema_version", schemaVersion)
+            .put("count", sessions.size)
+        val map = JSONObject()
+        sessions.forEach { (name, state) -> map.put(name, state.toJson()) }
+        root.put("sessions", map)
+        val mirror = (sessions[CanvasControlCoordinator.DEFAULT_SESSION]
+            ?: CanvasControlState(state = CanvasControlCoordinator.STATE_IDLE)).toJson()
+        mirror.remove("session")
+        mirror.keys().forEach { key -> root.put(key, mirror.opt(key)) }
+        root.put("last_seen_request_id", lastSeenRequestId ?: JSONObject.NULL)
+        root.put("last_seen_action", lastSeenAction ?: JSONObject.NULL)
+        root.put("last_seen_at", lastSeenAt ?: JSONObject.NULL)
+        root.put("updated_at", updatedAt)
+        return root
+    }
+
+    companion object {
+        fun fromJson(json: JSONObject): CanvasControlFile {
+            val version = json.optInt("schema_version", 2)
+            val sessionsJson = json.optJSONObject("sessions")
+            val sessions: Map<String, CanvasControlState> =
+                if (version >= CanvasControlCoordinator.SCHEMA_VERSION && sessionsJson != null) {
+                    val parsed = LinkedHashMap<String, CanvasControlState>()
+                    sessionsJson.keys().forEach { name ->
+                        sessionsJson.optJSONObject(name)?.let { parsed[name] = CanvasControlState.fromJson(it) }
+                    }
+                    parsed
+                } else {
+                    // v1/v2：整个文件就是一个 default 会话。
+                    mapOf(CanvasControlCoordinator.DEFAULT_SESSION to CanvasControlState.fromJson(json))
+                }
+            return CanvasControlFile(
+                schemaVersion = CanvasControlCoordinator.SCHEMA_VERSION,
+                lastSeenRequestId = json.opt("last_seen_request_id") as? String,
+                lastSeenAction = json.opt("last_seen_action") as? String,
+                lastSeenAt = (json.opt("last_seen_at") as? Number)?.toLong(),
+                updatedAt = json.optLong("updated_at", 0L),
+                sessions = sessions,
+            )
+        }
     }
 }

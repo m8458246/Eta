@@ -18,11 +18,14 @@ internal class CanvasControlReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         val appContext = context.applicationContext
         val requestId = intent.getStringExtra(CanvasControlCoordinator.EXTRA_REQUEST_ID)
+        val session = intent.getStringExtra(CanvasControlCoordinator.EXTRA_SESSION)
         val actionName = when (action) {
             CanvasControlCoordinator.ACTION_LAUNCH -> CanvasControlCoordinator.ACTION_NAME_LAUNCH
             CanvasControlCoordinator.ACTION_REPLACE -> CanvasControlCoordinator.ACTION_NAME_REPLACE
             CanvasControlCoordinator.ACTION_RELEASE -> CanvasControlCoordinator.ACTION_NAME_RELEASE
             CanvasControlCoordinator.ACTION_STATUS -> CanvasControlCoordinator.ACTION_NAME_STATUS
+            CanvasControlCoordinator.ACTION_LIST -> CanvasControlCoordinator.ACTION_NAME_LIST
+            CanvasControlCoordinator.ACTION_RELEASE_ALL -> CanvasControlCoordinator.ACTION_NAME_RELEASE_ALL
             else -> null
         }
         if (actionName == null) {
@@ -33,18 +36,22 @@ internal class CanvasControlReceiver : BroadcastReceiver() {
         when (action) {
             CanvasControlCoordinator.ACTION_LAUNCH -> CanvasControlCoordinator.launch(
                 context = appContext,
+                session = session,
                 packageName = intent.getStringExtra(CanvasControlCoordinator.EXTRA_PACKAGE),
                 activity = intent.getStringExtra(CanvasControlCoordinator.EXTRA_ACTIVITY),
                 requestId = requestId,
             )
             CanvasControlCoordinator.ACTION_REPLACE -> CanvasControlCoordinator.replace(
                 context = appContext,
+                session = session,
                 packageName = intent.getStringExtra(CanvasControlCoordinator.EXTRA_PACKAGE),
                 activity = intent.getStringExtra(CanvasControlCoordinator.EXTRA_ACTIVITY),
                 requestId = requestId,
             )
-            CanvasControlCoordinator.ACTION_RELEASE -> CanvasControlCoordinator.release(appContext, requestId)
-            CanvasControlCoordinator.ACTION_STATUS -> CanvasControlCoordinator.status(appContext)
+            CanvasControlCoordinator.ACTION_RELEASE -> CanvasControlCoordinator.release(appContext, session, requestId)
+            CanvasControlCoordinator.ACTION_RELEASE_ALL -> CanvasControlCoordinator.releaseAll(appContext, requestId)
+            CanvasControlCoordinator.ACTION_STATUS -> CanvasControlCoordinator.status(appContext, session)
+            CanvasControlCoordinator.ACTION_LIST -> CanvasControlCoordinator.status(appContext, null)
             else -> Unit
         }
     }

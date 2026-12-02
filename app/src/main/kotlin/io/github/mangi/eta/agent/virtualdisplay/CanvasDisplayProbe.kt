@@ -58,7 +58,13 @@ internal object CanvasDisplayProbe {
             raw
         }
 
-    fun surfaceFlingerDisplayToken(context: Context): String? {
+    /** 按画布名取 token：多会话时每块屏有唯一名字（`EtaAgentVirtualDisplay[<session>]`）。 */
+    fun displayTokenForName(context: Context, displayName: String): String? {
+        val dump = surfaceFlingerDisplayDump(context) ?: return null
+        return parseDisplayToken(dump, displayName)
+    }
+
+    private fun surfaceFlingerDisplayDump(context: Context): String? {
         if (!RootAccess.isGranted) return null
         val executor = BoundedRootCommandExecutor(AndroidAgentLogger, rootAvailable = { RootAccess.isGranted })
         val result = try {
@@ -66,8 +72,7 @@ internal object CanvasDisplayProbe {
         } finally {
             executor.close()
         }
-        if (!result.ok) return null
-        return parseDisplayToken(result.stdout)
+        return result.stdout.takeIf { result.ok }
     }
 
     /** `ON` / `DOZE` / `OFF` / `UNKNOWN`；虚拟屏跟随主屏电源状态。 */

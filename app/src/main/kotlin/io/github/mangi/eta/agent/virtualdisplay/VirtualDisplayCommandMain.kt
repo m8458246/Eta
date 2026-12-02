@@ -120,6 +120,9 @@ internal object VirtualDisplayCommandMain {
         val width = request.optInt("width", 1080).coerceIn(320, 4096)
         val height = request.optInt("height", 2400).coerceIn(320, 4096)
         val densityDpi = request.optInt("density_dpi", 420).coerceIn(120, 960)
+        val displayName = request.optString("display_name").trim()
+            .takeIf { it.isNotBlank() }
+            ?: CanvasRoutingPolicy.VIRTUAL_DISPLAY_NAME
 
         val surface = acquireSurfaceFromApp(userId, token)
         if (surface == null || !surface.isValid) {
@@ -130,7 +133,7 @@ internal object VirtualDisplayCommandMain {
         // 优先切换至 SYSTEM_UID (1000) 以通过 DisplayManagerService 对 ADD_TRUSTED_DISPLAY 与 CAPTURE_VIDEO_OUTPUT 的校验
         switchToSystemUidIfPossible()
 
-        val virtualDisplay = createTrustedVirtualDisplay(surface, width, height, densityDpi)
+        val virtualDisplay = createTrustedVirtualDisplay(surface, width, height, densityDpi, displayName)
         if (virtualDisplay == null) {
             surface.release()
             println(RESULT_PREFIX + JSONObject().put("ok", false).put("code", "CREATE_DISPLAY_FAILED"))
@@ -352,12 +355,13 @@ internal object VirtualDisplayCommandMain {
         width: Int,
         height: Int,
         densityDpi: Int,
+        displayName: String = CanvasRoutingPolicy.VIRTUAL_DISPLAY_NAME,
     ): android.hardware.display.VirtualDisplay? = runCatching {
         val activityThreadClass = Class.forName("android.app.ActivityThread")
         val thread = activityThreadClass.getMethod("systemMain").invoke(null)
         val systemContext = activityThreadClass.getMethod("getSystemContext").invoke(thread) as android.content.Context
         val config = android.hardware.display.VirtualDisplayConfig.Builder(
-            CanvasRoutingPolicy.VIRTUAL_DISPLAY_NAME,
+            displayName,
             width,
             height,
             densityDpi,
