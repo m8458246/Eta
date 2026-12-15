@@ -26,8 +26,8 @@
 | --- | --- | --- |
 | `CANVAS_LAUNCH` | `session`、`package`（必填）、`activity`、`request_id` | 确保该会话画布存在并在其上启动应用；该会话已被别的应用占用 → `FAILED` + `BUSY` |
 | `CANVAS_REPLACE` | 同上 | 在该会话内显式换包（force-stop 上一个应用，复用同一块 display） |
-| `CANVAS_RELEASE` | `session`、`request_id` | 停应用、销毁该会话画布、状态回 `IDLE` |
-| `CANVAS_RELEASE_ALL` | `request_id` | 释放全部会话并清空状态条目 |
+| `CANVAS_RELEASE` | `session`、`request_id` | 停应用、销毁该会话画布、状态回 `IDLE`（清理路径不看开关，开关关掉也能收尾） |
+| `CANVAS_RELEASE_ALL` | `request_id` | 释放全部会话（停掉画布上的应用进程）并清空状态条目，同时作废在途请求 |
 | `CANVAS_STATUS` | `session`（可选） | 对账：不带 session 核对全部；带 session 只核对该会话 |
 | `CANVAS_LIST` | 无 | 等同不带 session 的 `STATUS`：刷新并列出全部会话 |
 
@@ -56,6 +56,7 @@
 
 - `sessions` 是事实源；**顶层字段是 `default` 会话的镜像**，不传 session 的老调用方零改动可读。
 - `count` = `sessions` 条目数（含 `IDLE` / `FAILED` 条目）。
+- 落盘时会裁掉陈旧条目：非托管、处于 `IDLE` / `FAILED` 且 7 天未更新；条目总数上限 24（仍被托管的会话不受限）。
 - `display_token` 是**字符串**（19~20 位），直接给 `screencap -d`，不会丢精度。
 - `display_state`：`ON` / `DOZE` / `OFF` / `UNKNOWN`；`DOZE`、`OFF` 时截图必黑。
 - `warning`：`DISPLAY_DOZING` / `DISPLAY_OFF` / `DISPLAY_TOKEN_UNAVAILABLE` / `APP_NOT_RUNNING` / `DISPLAY_GONE` / `RELEASE_FAILED`。

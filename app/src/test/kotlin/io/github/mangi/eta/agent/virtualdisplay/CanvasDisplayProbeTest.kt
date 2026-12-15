@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -136,5 +137,42 @@ class CanvasDisplayProbeTest {
         assertEquals("old", file.lastSeenRequestId)
         // 迁移后写出的仍然是 v3
         assertEquals(CanvasControlCoordinator.SCHEMA_VERSION, JSONObject(file.toJson().toString()).getInt("schema_version"))
+    }
+
+    @Test
+    fun staleIdleSessionsArePrunedWhileActiveAndRecentSurvive() {
+        val now = 1_800_000_000_000L
+        val stale = now - CanvasControlFile.STALE_SESSION_MS - 1_000L
+        val file = CanvasControlFile(
+            updatedAt = now,
+            sessions = linkedMapOf(
+                "old" to CanvasControlState(state = CanvasControlCoordinator.STATE_IDLE, session = "old", updatedAt = stale),
+                "gone" to CanvasControlState(state = CanvasControlCoordinator.STATE_FAILED, session = "gone", updatedAt = stale),
+                "fresh" to CanvasControlState(state = CanvasControlCoordinator.STATE_IDLE, session = "fresh", updatedAt = now - 1_000L),
+                "live" to CanvasControlState(state = CanvasControlCoordinator.STATE_READY, session = "live", updatedAt = stale),
+            ),
+        )
+        val pruned = file.pruned(activeSessions = setOf("live"), now = now)
+        assertEquals(setOf("fresh", "live"), pruned.sessions.keys)
+        // 没有可裁剪项时原样返回同一个对象，不做无谓拷贝
+        assertSame(file, file.pruned(activeSessions = setOf("live"), now = stale))
+    }
+
+    @Test
+    fun retainedSessionEntriesAreCappedButHostedOnesAreKept() {
+        val now = 1_800_000_000_000L
+        val sessions = linkedMapOf<String, CanvasControlState>()
+        repeat(CanvasControlFile.MAX_RETAINED_SESSIONS + 5) { index ->
+            sessions["s$index"] = CanvasControlState(
+                state = CanvasControlCoordinator.STATE_IDLE,
+                session = "s$index",
+                updatedAt = now - index * 1_000L,
+            )
+        }
+        val hosted = "s${CanvasControlFile.MAX_RETAINED_SESSIONS + 4}"
+        val pruned = CanvasControlFile(updatedAt = now, sessions = sessions).pruned(setOf(hosted), now)
+        assertEquals(CanvasControlFile.MAX_RETAINED_SESSIONS, pruned.sessions.size)
+        assertTrue(pruned.sessions.containsKey(hosted))
+        assertTrue(pruned.sessions.containsKey("s0"))
     }
 }
