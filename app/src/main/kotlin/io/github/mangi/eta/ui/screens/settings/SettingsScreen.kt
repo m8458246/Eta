@@ -549,7 +549,6 @@ private fun SettingsPageContent(
                     title = stringResource(R.string.settings_canvas_control_title),
                     summary = stringResource(R.string.settings_canvas_control_summary),
                     key = Prefs.Keys.CANVAS_CONTROL_ENABLED,
-                    icon = Icons.Rounded.Code,
                     history = enhancementHistory,
                 )
                 ArrowPreference(
