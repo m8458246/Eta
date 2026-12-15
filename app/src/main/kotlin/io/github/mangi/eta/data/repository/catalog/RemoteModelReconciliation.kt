@@ -51,8 +51,12 @@ internal fun reconcileRemoteModels(
                         customBody = stored.customBody,
                         // 运行窗口只读覆盖值；用户未填写时才采用远端明确给出的窗口。
                         contextWindowOverride = configuredWindow ?: remote.contextWindow,
+                        maxOutputTokens = remote.maxOutputTokens ?: stored.maxOutputTokens,
+                        reasoningField = remote.reasoningField ?: stored.reasoningField,
                         reasoningOverride = stored.reasoningOverride,
                         reasoningCapabilitiesOverride = stored.reasoningCapabilitiesOverride,
+                        apiProtocolOverride = stored.apiProtocolOverride,
+                        baseUrlOverride = stored.baseUrlOverride,
                         source = if (stored.source == ModelSource.MANUAL) ModelSource.MANUAL else ModelSource.REMOTE,
                         createdAt = stored.createdAt,
                     ))

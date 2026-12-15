@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import org.json.JSONArray
 import org.json.JSONObject
+import io.github.mangi.eta.agent.model.provider.AgentModelClient
 import io.github.mangi.eta.agent.terminal.files.FileToolDispatcher
 import io.github.mangi.eta.agent.terminal.files.FileToolException
 import io.github.mangi.eta.agent.terminal.files.LocalFileToolBackend
@@ -30,11 +31,49 @@ internal class RootShellTerminalController(
     private val rootAvailable: () -> Boolean = { TerminalRuntime.rootAvailable },
     executionContext: TerminalExecutionContext? = null,
 ) : AutoCloseable {
-    private companion object {
-        const val USER_STORAGE = "/storage/emulated/0"
-        const val MAX_TIMEOUT_SECONDS = 180
-        const val MAX_OUTPUT_CHARS = 16_000
-        const val MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
+    companion object {
+        private const val USER_STORAGE = "/storage/emulated/0"
+        private const val MAX_TIMEOUT_SECONDS = 180
+        private const val MAX_OUTPUT_CHARS = 16_000
+        private const val MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
+
+        internal fun androidCommandNotFoundHint(
+            environment: TerminalEnvironment,
+            exitCode: Int,
+            linuxReady: Boolean,
+        ): String? = if (environment == TerminalEnvironment.ANDROID && exitCode == 127 && linuxReady) {
+            "当前在 Android Shell 中未找到该命令；完整 Linux 环境已就绪，开发、脚本或数据处理请显式传 environment=\"linux\"。"
+        } else {
+            null
+        }
+
+        internal fun attachLinuxPathHintIfNeeded(
+            rawResult: String,
+            environment: TerminalEnvironment,
+            args: JSONObject,
+            linuxReady: Boolean,
+        ): String {
+            if (environment != TerminalEnvironment.ANDROID || !linuxReady) return rawResult
+            val candidatePath = args.optString("path").ifBlank { args.optString("cwd") }.trim()
+            if (!looksLikeLinuxGuestPath(candidatePath)) return rawResult
+            val json = runCatching { JSONObject(rawResult) }.getOrNull() ?: return rawResult
+            if (json.optBoolean("ok") || json.optString("code") != "FILE_NOT_FOUND" || json.has("hint")) {
+                return rawResult
+            }
+            return json.put(
+                "hint",
+                "路径 \"$candidatePath\" 属于 Linux 环境，当前为 environment=\"android\"；请显式传入 environment=\"linux\" 重试。",
+            ).toString()
+        }
+
+        private fun looksLikeLinuxGuestPath(path: String): Boolean =
+            path == "/workspace" ||
+                path.startsWith("/workspace/") ||
+                path == "/root" ||
+                path.startsWith("/root/") ||
+                path.startsWith("/home/") ||
+                path.startsWith("/usr/") ||
+                path.startsWith("/opt/")
     }
 
     private val sessions = linkedMapOf<String, TerminalSession>()
@@ -156,7 +195,7 @@ internal class RootShellTerminalController(
             return errorJson("TERMINAL_CLOSED", "terminal controller 已关闭")
         }
 
-        val mkdirDefault = if (safeCwd == androidWorkspace()) "mkdir -p ${shellQuote(safeCwd)} && " else ""
+        val mkdirDefault = if (shouldAutoCreateDir(safeCwd, normalizedEnvironment, normalizedIdentity)) "mkdir -p ${shellQuote(safeCwd)} && " else ""
         val probeMarker = TerminalExecutionProbe.marker()
         val setup = "${mkdirDefault}cd ${shellQuote(safeCwd)} && export TERM=dumb NO_COLOR=1 && {\n${TerminalExecutionProbe.script(probeMarker)}\n}"
         val setupResult = runSessionCommand(session, setup, timeoutMs = 5_000)
@@ -424,6 +463,10 @@ internal class RootShellTerminalController(
             .put("stderr_truncated", !mergeStderr && result.stderr.length > MAX_OUTPUT_CHARS)
             .put("output_truncated", rawStdout.length > MAX_OUTPUT_CHARS || (!mergeStderr && result.stderr.length > MAX_OUTPUT_CHARS))
             .put("session_closed", result.timedOut || session.closed)
+            .also { json ->
+                androidCommandNotFoundHint(session.environment, result.exitCode, executionContext.linuxReady)
+                    ?.let { json.put("hint", it) }
+            }
             .toString()
     }
 
@@ -528,7 +571,7 @@ internal class RootShellTerminalController(
         environmentPreflight(normalizedIdentity, environment)?.let { return it }
         val safeCwd = normalizeCwd(cwd, environment, normalizedIdentity)
         val timeout = timeoutSeconds.coerceIn(1, MAX_TIMEOUT_SECONDS)
-        val setup = if (safeCwd == androidWorkspace()) "mkdir -p ${shellQuote(safeCwd)} && " else ""
+        val setup = if (shouldAutoCreateDir(safeCwd, environment, normalizedIdentity)) "mkdir -p ${shellQuote(safeCwd)} && " else ""
         val probeMarker = TerminalExecutionProbe.marker()
         val fullCommand = "${setup}cd ${shellQuote(safeCwd)} && export TERM=dumb NO_COLOR=1 && {\n${TerminalExecutionProbe.script(probeMarker)}\n$trimmed\n}"
         val result = runText(
@@ -575,17 +618,26 @@ internal class RootShellTerminalController(
             .put("stdout_truncated", result.outputTruncated || rawStdout.length > MAX_OUTPUT_CHARS || (mergeStderr && result.stderrTruncated))
             .put("stderr_truncated", !mergeStderr && (result.stderrTruncated || result.stderr.length > MAX_OUTPUT_CHARS))
             .put("output_truncated", result.outputTruncated || result.stderrTruncated || rawStdout.length > MAX_OUTPUT_CHARS || result.stderr.length > MAX_OUTPUT_CHARS)
+            .also { json ->
+                androidCommandNotFoundHint(environment, result.exitCode, executionContext.linuxReady)
+                    ?.let { json.put("hint", it) }
+            }
             .toString()
     }
 
-    fun fileTool(name: String, args: JSONObject): String {
+    fun fileTool(name: String, args: JSONObject): String =
+        fileToolResult(name, args).content
+
+    fun fileToolResult(name: String, args: JSONObject): AgentModelClient.ToolResult {
         return try {
             val environment = normalizeEnvironment(args.optString("environment", "android"))
             val rootfsPath = rootfsPathFor(environment)
             val identity = args.optString("identity").ifBlank {
                 defaultIdentity(environment)
             }.let(::normalizeIdentity)
-            environmentPreflight(identity, environment, rootfsPath)?.let { return it }
+            environmentPreflight(identity, environment, rootfsPath)?.let {
+                return AgentModelClient.ToolResult(it)
+            }
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
             fun checkActive() {
                 if (processSupervisor.isClosing) throw FileToolException("CANCELLED", "文件操作已取消")
@@ -622,18 +674,28 @@ internal class RootShellTerminalController(
                     )
                 }
             }
-            FileToolDispatcher.execute(backend, name, args)
+            val detailed = FileToolDispatcher.executeDetailed(backend, name, args)
+            val content = attachLinuxPathHintIfNeeded(
+                rawResult = detailed.content,
+                environment = environment,
+                args = args,
+                linuxReady = executionContext.linuxReady,
+            )
+            AgentModelClient.ToolResult(
+                content = content,
+                command = detailed.activityPayload?.encodeForWire(),
+            )
         } catch (failure: FileToolException) {
-            errorJson(failure.code, failure.message ?: "文件操作失败")
+            AgentModelClient.ToolResult(errorJson(failure.code, failure.message ?: "文件操作失败"))
         } catch (_: IllegalArgumentException) {
-            errorJson("INVALID_ARGUMENT", "文件环境、路径或参数无效")
+            AgentModelClient.ToolResult(errorJson("INVALID_ARGUMENT", "文件环境、路径或参数无效"))
         } catch (failure: org.json.JSONException) {
-            errorJson("INVALID_ARGUMENT", failure.message ?: "文件参数缺失或类型错误")
+            AgentModelClient.ToolResult(errorJson("INVALID_ARGUMENT", failure.message ?: "文件参数缺失或类型错误"))
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            errorJson("CANCELLED", "文件操作已取消")
+            AgentModelClient.ToolResult(errorJson("CANCELLED", "文件操作已取消"))
         } catch (_: java.io.IOException) {
-            errorJson("FILE_IO_ERROR", "文件环境不可访问")
+            AgentModelClient.ToolResult(errorJson("FILE_IO_ERROR", "文件环境不可访问"))
         }
     }
 
@@ -673,11 +735,17 @@ internal class RootShellTerminalController(
     private fun defaultIdentity(environment: TerminalEnvironment): String =
         executionContext.identityFor(environment, rootAvailable())
 
-    private fun androidWorkspace(): String =
-        executionContext.androidWorkspacePath
+    private fun shouldAutoCreateDir(safeCwd: String, environment: TerminalEnvironment, identity: String): Boolean {
+        if (environment.isLinux) {
+            return safeCwd == executionContext.linuxWorkspacePath ||
+                safeCwd.startsWith("${executionContext.linuxWorkspacePath}/")
+        }
+        val workspace = executionContext.androidWorkspaceFor(identity)
+        return safeCwd == workspace || safeCwd.startsWith("$workspace/")
+    }
 
     private fun normalizeCwd(cwd: String?, environment: TerminalEnvironment, identity: String): String {
-        val defaultCwd = if (environment.isLinux) executionContext.linuxWorkspacePath else androidWorkspace()
+        val defaultCwd = if (environment.isLinux) executionContext.effectiveLinuxCwd else executionContext.androidCwdFor(identity)
         val requested = cwd.orEmpty().ifEmpty { defaultCwd }
         require('\u0000' !in requested && requested.length <= 4096) { "工作目录无效或过长" }
         val environmentPath = when {

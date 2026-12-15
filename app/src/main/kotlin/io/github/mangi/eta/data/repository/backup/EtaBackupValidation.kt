@@ -1,8 +1,11 @@
 package io.github.mangi.eta.data.repository.backup
 
 import io.github.mangi.eta.R
+import io.github.mangi.eta.agent.model.provider.ProviderUrls
 import io.github.mangi.eta.core.AppStrings
 import io.github.mangi.eta.data.db.ConversationStateEntity
+import io.github.mangi.eta.data.model.ApiProtocol
+import io.github.mangi.eta.data.model.Model
 import io.github.mangi.eta.data.model.ProviderAuthModes
 
 /** 校验只保留标识与角色关联所需的消息类型，正文和检查点逐条读取后释放。 */
@@ -98,6 +101,7 @@ internal object EtaBackupValidation {
                 messageCount = messageCount,
                 memoryBytes = header.memoryMd.toByteArray(Charsets.UTF_8).size,
                 characterCount = header.roleplay?.characters?.size ?: 0,
+                projectCount = header.projects.size,
             )
         } catch (failure: IllegalArgumentException) {
             if (failure is EtaBackupException) throw failure
@@ -131,6 +135,17 @@ internal object EtaBackupValidation {
                 AppStrings.get(
                     R.string.backup_err_invalid_catalog_revision,
                     "备份中的模型目录版本无效",
+                ),
+            )
+        }
+        val projectIds = document.projects.map { it.id }
+        if (projectIds.size != projectIds.toSet().size || projectIds.any(String::isBlank) ||
+            document.projects.any { it.name.isBlank() }
+        ) {
+            throw EtaBackupException(
+                AppStrings.get(
+                    R.string.backup_err_invalid_records_or_characters,
+                    "备份中的记录或角色数据无效",
                 ),
             )
         }
@@ -168,6 +183,20 @@ internal object EtaBackupValidation {
                     AppStrings.get(
                         R.string.backup_err_model_provider_mismatch,
                         "备份中的模型与提供商不匹配",
+                    ),
+                )
+            }
+            if (provider.models.any { model ->
+                    (model.maxOutputTokens != null && model.maxOutputTokens <= 0) ||
+                        (model.reasoningField != null && model.reasoningField.trim().lowercase() !in Model.KNOWN_REASONING_FIELDS) ||
+                        (model.apiProtocolOverride != null && ApiProtocol.normalizeOverride(model.apiProtocolOverride) == null) ||
+                        (model.baseUrlOverride != null && (model.baseUrlOverride.isBlank() || !ProviderUrls.isValidHttpBaseUrl(model.baseUrlOverride)))
+                }
+            ) {
+                throw EtaBackupException(
+                    AppStrings.get(
+                        R.string.backup_err_invalid_records_or_characters,
+                        "备份中的记录或角色数据无效",
                     ),
                 )
             }

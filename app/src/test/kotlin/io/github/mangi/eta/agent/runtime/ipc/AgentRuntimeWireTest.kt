@@ -235,8 +235,17 @@ class AgentRuntimeWireTest {
         val drained = AgentRuntimeWire.completedRunsFromBundle(AgentRuntimeWire.completedRunsToBundle(listOf(completed))).single()
         assertNull(drained.result.contextSnapshot)
         assertEquals("compact-1", drained.result.contextSnapshotRef)
-        val event = AgentEvent.ContextCompaction("operation", "completed", 9000, 2000)
+        val event = AgentEvent.ContextCompaction(
+            operationId = "operation",
+            phase = "completed",
+            tokensBefore = 9000,
+            tokensAfter = 2000,
+            archiveId = "fold-1",
+            summaryText = "### 已完成\n- 压缩摘要正文",
+            coveredUserTurns = 5,
+        )
         assertEquals(event, AgentEventJsonCodec.decode(AgentEventJsonCodec.encode(event)))
+        assertFalse(event.toLogLine().contains("压缩摘要正文"))
         val legacy = AgentRuntimeWire.toBundle(result).apply {
             remove("complete_result_json")
             remove("context_snapshot")
@@ -611,6 +620,52 @@ class AgentRuntimeWireTest {
         assertEquals(request, roundTripped)
         assertEquals(262_144, roundTripped.config.contextWindow)
         assertEquals(ReasoningEffort.HIGH, roundTripped.config.reasoningEffort)
+    }
+
+    @Test
+    fun modelCapabilitiesAndReasoningReplayMetadataSurviveIpcAndDefaultForLegacyBundles() {
+        val request = AgentRuntimeWire.RunRequest(
+            runId = "run-model-caps",
+            prompt = "验证新字段往返",
+            config = AgentModelClient.ModelConfig(
+                providerType = ProviderTypes.GEMINI,
+                geminiEndpointMode = io.github.mangi.eta.data.model.GeminiEndpointMode.GENERATE_CONTENT,
+                baseUrl = "https://generativelanguage.googleapis.com",
+                apiKey = "test-key",
+                model = "gemini-4-argon",
+                maxOutputTokens = 65_536,
+                supportsImageInput = false,
+                supportsTemperature = false,
+                reasoningReplayField = "reasoning_details",
+                reasoningEffort = ReasoningEffort.OFF,
+                systemPrompt = "",
+            ),
+            images = emptyList(),
+        )
+
+        val bundle = AgentRuntimeWire.toLegacyBundle(request)
+        val roundTripped = AgentRuntimeWire.runRequestFromBundle(bundle)
+        assertEquals(request, roundTripped)
+        assertEquals(65_536, roundTripped.config.maxOutputTokens)
+        assertFalse(roundTripped.config.supportsImageInput)
+        assertEquals(false, roundTripped.config.supportsTemperature)
+        assertEquals("reasoning_details", roundTripped.config.reasoningReplayField)
+        assertEquals(
+            io.github.mangi.eta.data.model.GeminiEndpointMode.GENERATE_CONTENT,
+            roundTripped.config.geminiEndpointMode,
+        )
+
+        val legacyBundle = AgentRuntimeWire.toLegacyBundle(request).apply {
+            remove("max_output_tokens")
+            remove("supports_image_input")
+            remove("supports_temperature")
+            remove("reasoning_replay_field")
+        }
+        val legacyConfig = AgentRuntimeWire.runRequestFromBundle(legacyBundle).config
+        assertNull(legacyConfig.maxOutputTokens)
+        assertTrue(legacyConfig.supportsImageInput)
+        assertNull(legacyConfig.supportsTemperature)
+        assertNull(legacyConfig.reasoningReplayField)
     }
 
     @Test

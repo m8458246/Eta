@@ -7,12 +7,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
@@ -27,10 +26,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.mangi.eta.R
+import io.github.mangi.eta.data.model.ApiProtocol
+import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.provider.CommunityCatalog
+import io.github.mangi.eta.data.provider.CommunityCatalogModel
 import io.github.mangi.eta.data.provider.CommunityCatalogProvider
 import io.github.mangi.eta.data.provider.CommunityCatalogSource
 import io.github.mangi.eta.ui.state.CommunityCatalogStore
+import io.github.mangi.eta.ui.components.ChoiceChip
 import io.github.mangi.eta.ui.components.ListEmptyState
 import io.github.mangi.eta.ui.components.PreferenceGroupItem
 import io.github.mangi.eta.ui.components.ScaffoldPage
@@ -49,7 +52,9 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.ErrorCorrection
+import top.yukonga.miuix.kmp.icon.symbol.NoNetwork1
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.CheckboxLocation
 import top.yukonga.miuix.kmp.preference.CheckboxPreference
@@ -71,7 +76,11 @@ internal fun CommunityCatalogScreen(
             term.isEmpty() ||
                 provider.name.contains(term, ignoreCase = true) ||
                 provider.id.contains(term, ignoreCase = true) ||
-                provider.baseUrl.contains(term, ignoreCase = true)
+                provider.baseUrl.contains(term, ignoreCase = true) ||
+                provider.availableProtocols.any { protocol ->
+                    protocol.displayName.contains(term, ignoreCase = true) ||
+                        protocol.shortLabel.contains(term, ignoreCase = true)
+                }
         }
     }
 
@@ -82,7 +91,7 @@ internal fun CommunityCatalogScreen(
         onBack = onBack,
         actions = {
             TopBarActionButton(
-                icon = MiuixIcons.Glass.Refresh,
+                icon = MiuixIcons.Symbol.Refresh,
                 contentDescription = stringResource(R.string.catalog_i18n_refresh),
                 enabled = !store.loading && !store.refreshing,
                 onClick = store::refresh,
@@ -155,7 +164,7 @@ internal fun CommunityCatalogScreen(
                     summary = stringResource(
                         if (catalog == null) R.string.catalog_i18n_empty_no_catalog_summary else R.string.catalog_i18n_empty_no_match_summary,
                     ),
-                    icon = if (catalog == null) Icons.Rounded.CloudOff else Icons.Rounded.SearchOff,
+                    icon = if (catalog == null) MiuixIcons.Symbol.NoNetwork1 else MiuixIcons.Symbol.ErrorCorrection,
                 )
             }
         } else {
@@ -169,9 +178,10 @@ internal fun CommunityCatalogScreen(
                         provider.models.size,
                         provider.models.size,
                     )
+                    val protocolsLabel = provider.availableProtocols.joinToString(" / ") { it.shortLabel }
                     ArrowPreference(
                         title = provider.name,
-                        summary = "${provider.baseUrl}\n$modelsCountText",
+                        summary = "${provider.baseUrl}\n$protocolsLabel · $modelsCountText",
                         onClick = { onNavigate(AppRoute.CommunityCatalogProvider(provider.id)) },
                     )
                 }
@@ -189,18 +199,35 @@ internal fun CommunityCatalogProviderScreen(
 ) {
     val scope = rememberCoroutineScope()
     var query by rememberSaveable(catalogId) { mutableStateOf("") }
+    var selectedProtocolWire by rememberSaveable(catalogId) { mutableStateOf<String?>(null) }
     var selectedIds by rememberSaveable(catalogId) { mutableStateOf(arrayListOf<String>()) }
     var importErrorRes by remember { mutableStateOf<Int?>(null) }
     var importInFlight by remember { mutableStateOf(false) }
     var selection by remember(catalogId) { mutableStateOf<CommunityCatalogProvider?>(null) }
     val provider = selection ?: store.catalog?.providers?.firstOrNull { it.id == catalogId }
-    val filteredModels = remember(provider, query) {
-        val term = query.trim()
-        provider?.models.orEmpty().filter { model ->
-            term.isEmpty() ||
-                model.displayName.contains(term, ignoreCase = true) ||
-                model.modelId.contains(term, ignoreCase = true)
+    val availableProtocols = remember(provider) { provider?.availableProtocols.orEmpty() }
+    val selectedProtocol = remember(selectedProtocolWire, availableProtocols) {
+        ApiProtocol.fromWire(selectedProtocolWire)?.takeIf { it in availableProtocols }
+    }
+    val protocolCounts = remember(provider) {
+        if (provider == null) {
+            emptyMap()
+        } else {
+            provider.models.groupingBy { it.effectiveProtocol(provider.protocol) }.eachCount()
         }
+    }
+    val filteredModels = remember(provider, query, selectedProtocol) {
+        val term = query.trim()
+        provider?.let { current ->
+            current.models.filter { model ->
+                (selectedProtocol == null || model.effectiveProtocol(current.protocol) == selectedProtocol) &&
+                    (
+                        term.isEmpty() ||
+                            model.displayName.contains(term, ignoreCase = true) ||
+                            model.modelId.contains(term, ignoreCase = true)
+                        )
+            }
+        }.orEmpty()
     }
 
     LaunchedEffect(catalogId) { store.ensureLoaded() }
@@ -262,6 +289,17 @@ internal fun CommunityCatalogProviderScreen(
         item(key = "provider") {
             ProviderSection(title = stringResource(R.string.catalog_i18n_provider_section)) {
                 BasicComponent(title = stringResource(R.string.catalog_i18n_field_name), summary = provider.name)
+                val overrideProtocols = availableProtocols.filter { it != provider.protocol }
+                val protocolSummary = if (overrideProtocols.isEmpty()) {
+                    provider.protocol.displayName
+                } else {
+                    stringResource(
+                        R.string.catalog_i18n_protocol_mixed,
+                        provider.protocol.displayName,
+                        overrideProtocols.joinToString(" / ") { it.shortLabel },
+                    )
+                }
+                BasicComponent(title = stringResource(R.string.provider_i18n_api_protocol), summary = protocolSummary)
                 BasicComponent {
                     Text(
                         text = "Base URL",
@@ -302,6 +340,32 @@ internal fun CommunityCatalogProviderScreen(
                     .padding(horizontal = 12.dp)
                     .padding(top = 4.dp, bottom = 8.dp),
             )
+        }
+        if (availableProtocols.size > 1) {
+            item(key = "protocol_filters") {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item(key = "all") {
+                        ChoiceChip(
+                            text = stringResource(R.string.catalog_i18n_filter_all, provider.models.size),
+                            selected = selectedProtocol == null,
+                            onClick = { selectedProtocolWire = null },
+                        )
+                    }
+                    items(availableProtocols, key = { it.wireId }) { protocol ->
+                        val count = protocolCounts[protocol] ?: 0
+                        ChoiceChip(
+                            text = "${protocol.shortLabel} ($count)",
+                            selected = selectedProtocol == protocol,
+                            onClick = {
+                                selectedProtocolWire = if (selectedProtocol == protocol) null else protocol.wireId
+                            },
+                        )
+                    }
+                }
+            }
         }
         item(key = "models_title") {
             val visibleIds = remember(filteredModels) { filteredModels.mapTo(mutableSetOf()) { it.modelId } }
@@ -360,12 +424,15 @@ internal fun CommunityCatalogProviderScreen(
                         R.string.catalog_i18n_context_tokens,
                         formatCompactTokenCount(model.contextWindow),
                     )
+                    val reasoningSummary = catalogReasoningSummary(model)
                     CheckboxPreference(
                         title = model.displayName,
                         summary = buildString {
                             append(model.modelId)
+                            model.protocolOverride?.let { append(" · "); append(it.shortLabel) }
                             append(" · ")
                             append(contextLabel)
+                            reasoningSummary?.let { append(" · "); append(it) }
                             model.releaseDate?.let { append(" · "); append(it) }
                         },
                         checked = model.modelId in selectedIds,
@@ -383,6 +450,29 @@ internal fun CommunityCatalogProviderScreen(
             }
         }
     }
+}
+
+@Composable
+private fun catalogReasoningSummary(model: CommunityCatalogModel): String? {
+    if (!model.reasoning) return null
+    val capabilities = model.reasoningCapabilities
+        ?: return stringResource(R.string.catalog_i18n_reasoning_supported)
+    if (capabilities.supportedEfforts.isNotEmpty()) {
+        val labels = buildList {
+            if (capabilities.canDisable && !capabilities.mandatory) {
+                add(ReasoningEffort.OFF.displayName)
+            }
+            capabilities.supportedEfforts.forEach { add(it.displayName) }
+        }
+        return stringResource(R.string.catalog_i18n_reasoning_efforts, labels.joinToString("/"))
+    }
+    return stringResource(
+        if (capabilities.canDisable && !capabilities.mandatory) {
+            R.string.catalog_i18n_reasoning_toggle
+        } else {
+            R.string.catalog_i18n_reasoning_always_on
+        },
+    )
 }
 
 @Composable

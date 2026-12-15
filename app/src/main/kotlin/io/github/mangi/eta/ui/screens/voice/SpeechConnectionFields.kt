@@ -3,11 +3,11 @@ package io.github.mangi.eta.ui.screens.voice
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Column
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.res.stringResource
@@ -23,10 +23,11 @@ import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.ExpandList
 import top.yukonga.miuix.kmp.preference.SwitchPreference
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 
 @Composable
 internal fun SpeechConnectionSection(store: SpeechSettingsStore, synthesis: Boolean) {
@@ -34,6 +35,7 @@ internal fun SpeechConnectionSection(store: SpeechSettingsStore, synthesis: Bool
         when (store.settings.asr) {
             AsrProvider.MIMO -> MimoAsrConnectionSection(store)
             AsrProvider.DEEPSEEK -> DeepSeekAsrConnectionSection(store)
+            AsrProvider.OPENAI_COMPATIBLE -> OpenAiAsrConnectionSection(store)
             AsrProvider.QWEN_REALTIME, AsrProvider.QWEN_FLASH, AsrProvider.QWEN_FILE, AsrProvider.DOUBAO ->
                 QwenDoubaoConnectionSection(store, synthesis = false)
         }
@@ -46,6 +48,7 @@ internal fun SpeechConnectionSection(store: SpeechSettingsStore, synthesis: Bool
         TtsProvider.MINIMAX -> MiniMaxConnectionSection(store)
         TtsProvider.MIMO -> MimoTtsConnectionSection(store)
         TtsProvider.DEEPSEEK -> DeepSeekTtsConnectionSection(store)
+        TtsProvider.OPENAI_COMPATIBLE -> OpenAiTtsConnectionSection(store)
     }
 }
 
@@ -146,7 +149,7 @@ private fun QwenDoubaoConnectionSection(store: SpeechSettingsStore, synthesis: B
                 title = stringResource(R.string.speech_advanced),
                 endActions = {
                     Icon(
-                        imageVector = Icons.Rounded.ExpandMore,
+                        painter = rememberSymbolPainter(MiuixIcons.Symbol.ExpandList),
                         contentDescription = stringResource(
                             if (advanced) R.string.speech_collapse else R.string.speech_expand,
                         ),
@@ -196,16 +199,6 @@ private fun QwenDoubaoConnectionSection(store: SpeechSettingsStore, synthesis: B
                                     )
                                 },
                             )
-                            SettingsTextField(
-                                label = stringResource(R.string.speech_resource_id_hint),
-                                value = config.resourceId,
-                                onChange = { value ->
-                                    store.edit(
-                                        if (synthesis) settings.copy(doubaoTts = config.copy(resourceId = value.trim()))
-                                        else settings.copy(doubaoAsr = config.copy(resourceId = value.trim())),
-                                    )
-                                },
-                            )
                         }
                     }
                 }
@@ -214,11 +207,7 @@ private fun QwenDoubaoConnectionSection(store: SpeechSettingsStore, synthesis: B
         if (advanced) {
             SpeechNote(
                 stringResource(
-                    when {
-                        qwen -> R.string.speech_qwen_base_url_note
-                        synthesis -> R.string.speech_doubao_tts_note
-                        else -> R.string.speech_doubao_asr_note
-                    },
+                    if (qwen) R.string.speech_qwen_base_url_note else R.string.speech_doubao_connection_advanced_note,
                 ),
             )
         }

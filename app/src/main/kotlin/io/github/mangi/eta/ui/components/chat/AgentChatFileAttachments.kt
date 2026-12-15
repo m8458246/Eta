@@ -17,13 +17,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.captionBar
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -33,11 +34,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
@@ -81,15 +77,19 @@ import top.yukonga.miuix.kmp.glass.GlassTransformPopup
 import top.yukonga.miuix.kmp.glass.glassPopupAnchor
 import top.yukonga.miuix.kmp.glass.glassPopupAnchorContent
 import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
+import io.github.mangi.eta.ui.components.rememberSymbolVector
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Add
-import top.yukonga.miuix.kmp.icon.glass.Edit
-import top.yukonga.miuix.kmp.icon.glass.File
-import top.yukonga.miuix.kmp.icon.glass.FolderOutline
-import top.yukonga.miuix.kmp.icon.glass.ImageOutline
+import top.yukonga.miuix.kmp.icon.symbol.Add
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Edit
+import top.yukonga.miuix.kmp.icon.symbol.File
+import top.yukonga.miuix.kmp.icon.symbol.Folder
+import top.yukonga.miuix.kmp.icon.symbol.Image
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.squircle.squircleBorder
 import top.yukonga.miuix.kmp.squircle.squircleSurface
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.window.LocalWindowComponentFrame
 import io.github.mangi.eta.ui.components.DialogActions
 import io.github.mangi.eta.ui.components.TopLayer
 import io.github.mangi.eta.ui.components.color
@@ -110,9 +110,9 @@ internal data class InputBarPopupLayout(
 /**
  * 底部输入区弹窗需悬浮在整块输入容器上方，避免回退向上展开时压住按钮与输入栏本身。
  *
- * `GlassTransformPopup` 内部按无 `ime` 的窗口底边判断是否向下展开；当软键盘抬高输入栏时，
- * 下方看似空余极大而触发向下对齐，导致菜单压回输入框并被键盘裁切。这里按相同的窗口底边
- * 提前判定实际对齐方向，并在向下对齐分支反推 `gap`，让菜单底边始终停在输入栏上方 [ChatInputPopupMargin]。
+ * 与 `TopLayerHost` 注入给 `GlassPopupSurface` 的安全区（`systemBars ∪ displayCutout ∪ ime`）
+ * 保持一致：先以相同边界判定实际对齐方向，当轻量菜单高度小于输入栏下方剩余空间而触发向下对齐时，
+ * 反推 `gap` 使菜单底边始终停在输入栏上方 [ChatInputPopupMargin]。
  */
 internal fun calculateInputBarPopupLayout(
     inputContainerTopPx: Float,
@@ -163,10 +163,15 @@ internal fun rememberInputBarPopupLayout(
     measuredHeightPx: Float,
 ): InputBarPopupLayout {
     val density = LocalDensity.current
-    val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
-    val navBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
-    val captionBarBottomPx = WindowInsets.captionBar.getBottom(density).toFloat()
-    val windowBottomPx = LocalWindowInfo.current.containerSize.height - navBarBottomPx - captionBarBottomPx
+    val existingFrameInsets = LocalWindowComponentFrame.current?.insets
+    val baseSafeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.ime)
+    val safeInsets = if (existingFrameInsets != null) {
+        baseSafeInsets.union(existingFrameInsets)
+    } else {
+        baseSafeInsets
+    }
+    val statusBarTopPx = safeInsets.getTop(density).toFloat()
+    val windowBottomPx = LocalWindowInfo.current.containerSize.height - safeInsets.getBottom(density).toFloat()
     return with(density) {
         calculateInputBarPopupLayout(
             inputContainerTopPx = inputContainerTopPx,
@@ -267,7 +272,7 @@ internal fun AgentAttachmentPickerButton(
                 },
         ) {
             Icon(
-                imageVector = MiuixIcons.Glass.Add,
+                painter = rememberSymbolPainter(MiuixIcons.Symbol.Add),
                 contentDescription = stringResource(R.string.ui_add_attachment_dba9e8),
                 modifier = Modifier
                     .size(23.dp)
@@ -276,14 +281,12 @@ internal fun AgentAttachmentPickerButton(
             )
         }
         val overlayBackdrop = currentGlassOverlayBackdrop() ?: glassBackdrop
-        val optionIcons = remember {
-            listOf(
-                MiuixIcons.Glass.ImageOutline,
-                MiuixIcons.Glass.File,
-                MiuixIcons.Glass.FolderOutline,
-                MiuixIcons.Glass.Edit,
-            )
-        }
+        val optionIcons = listOf(
+            rememberSymbolVector(MiuixIcons.Symbol.Image),
+            rememberSymbolVector(MiuixIcons.Symbol.File),
+            rememberSymbolVector(MiuixIcons.Symbol.Folder),
+            rememberSymbolVector(MiuixIcons.Symbol.Edit),
+        )
         TopLayer {
             GlassTransformPopup(
                 show = showPopup,
@@ -295,7 +298,7 @@ internal fun AgentAttachmentPickerButton(
                 onMeasured = { measuredPopupHeightPx = it.height },
                 anchorContent = {
                     Icon(
-                        imageVector = MiuixIcons.Glass.Add,
+                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Add),
                         contentDescription = null,
                         modifier = Modifier.size(23.dp),
                         tint = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.72f),
@@ -399,11 +402,13 @@ internal fun PendingFileReferenceStrip(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
-                    imageVector = if (reference.kind == AgentFileReferenceKind.Directory) {
-                        Icons.Rounded.FolderOpen
-                    } else {
-                        Icons.Rounded.Description
-                    },
+                    painter = rememberSymbolPainter(
+                        if (reference.kind == AgentFileReferenceKind.Directory) {
+                            MiuixIcons.Symbol.Folder
+                        } else {
+                            MiuixIcons.Symbol.File
+                        },
+                    ),
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                     tint = MiuixTheme.colorScheme.primary,
@@ -425,7 +430,7 @@ internal fun PendingFileReferenceStrip(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Close,
+                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1),
                         contentDescription = stringResource(R.string.ui_remove_file_reference_04bbfc),
                         modifier = Modifier.size(15.dp),
                         tint = MiuixTheme.colorScheme.onSurfaceVariantActions,
@@ -490,11 +495,13 @@ internal fun SentFileReferenceFlow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
-                    imageVector = if (reference.kind == AgentFileReferenceKind.Directory) {
-                        Icons.Rounded.FolderOpen
-                    } else {
-                        Icons.Rounded.Description
-                    },
+                    painter = rememberSymbolPainter(
+                        if (reference.kind == AgentFileReferenceKind.Directory) {
+                            MiuixIcons.Symbol.Folder
+                        } else {
+                            MiuixIcons.Symbol.File
+                        },
+                    ),
                     contentDescription = null,
                     modifier = Modifier.size(17.dp),
                     tint = MiuixTheme.colorScheme.primary,

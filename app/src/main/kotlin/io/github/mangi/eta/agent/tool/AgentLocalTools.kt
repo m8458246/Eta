@@ -12,7 +12,6 @@ import io.github.mangi.eta.agent.device.RootAccess
 import io.github.mangi.eta.agent.device.RootShellDeviceController
 import io.github.mangi.eta.agent.media.ModelImageBudget
 import io.github.mangi.eta.agent.model.AgentScreenObservationContract
-import io.github.mangi.eta.agent.model.AgentSensitiveToolPolicy
 import io.github.mangi.eta.agent.model.catalog.AgentFileToolCatalog
 import io.github.mangi.eta.agent.model.catalog.AgentPhoneToolCatalog
 import io.github.mangi.eta.agent.model.catalog.AgentTerminalToolCatalog
@@ -30,9 +29,7 @@ import io.github.mangi.eta.agent.terminal.DetachedTaskSupervisor
 import io.github.mangi.eta.agent.terminal.RootShellTerminalController
 import io.github.mangi.eta.agent.terminal.TerminalExecutionContext
 import io.github.mangi.eta.agent.terminal.TerminalRuntime
-import io.github.mangi.eta.agent.terminal.linux.LinuxEnvironmentPaths
 import io.github.mangi.eta.agent.terminal.linux.SharedFolderMounts
-import io.github.mangi.eta.agent.terminal.terminalEnvironment
 import io.github.mangi.eta.agent.tool.chat.AgentImageTools
 import io.github.mangi.eta.agent.tool.device.ActiveDisplayUnavailableException
 import io.github.mangi.eta.agent.tool.device.AgentStructuredDeviceTools
@@ -48,7 +45,6 @@ import io.github.mangi.eta.data.repository.AgentMemoryException
 import io.github.mangi.eta.data.repository.AgentMemoryMutation
 import io.github.mangi.eta.data.repository.AgentMemoryRepository
 import io.github.mangi.eta.data.repository.AgentMemoryWriteResult
-import io.github.mangi.eta.data.repository.LinuxEnvironmentSettingsRepository
 import io.github.mangi.eta.data.repository.WebToolsSettingsRepository
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -105,6 +101,8 @@ internal class AgentLocalTools(
     private val guiControl: GuiControlCoordinator.RunControl? = null,
     private val imageBudgetProvider: () -> ModelImageBudget = { ModelImageBudget.DEFAULT },
     browserSession: AgentBrowserSession? = null,
+    browserSessionProvider: (() -> AgentBrowserSession)? = null,
+    terminalExecutionContextOverride: TerminalExecutionContext? = null,
 ) : AgentModelClient.ToolExecutor, AutoCloseable {
 
     private val closed = AtomicBoolean(false)
@@ -112,7 +110,9 @@ internal class AgentLocalTools(
     @Volatile
     private var activeDisplayId: Int = Display.DEFAULT_DISPLAY
 
-    private val browserSessionRef = lazy { browserSession ?: AgentBrowserSession() }
+    private val browserSessionRef = lazy {
+        browserSessionProvider?.invoke() ?: browserSession ?: AgentBrowserSession()
+    }
     private val deviceController = RootShellDeviceController(logger, screenshotExcludedPackages, rootAvailable)
     private val rootCommandExecutor = BoundedRootCommandExecutor(logger, rootAvailable = rootAvailable)
     private val structuredDeviceTools = AgentStructuredDeviceTools(
@@ -128,13 +128,7 @@ internal class AgentLocalTools(
         localNetworkAccess = { LocalNetworkPermission.accessState(context).name.lowercase(Locale.ROOT) },
         runtimeConfig = { runBlocking { WebToolsSettingsRepository.resolveRuntimeConfig(context) } },
     )
-    val terminalExecutionContext = LinuxEnvironmentSettingsRepository.current(context).terminalEnvironment.let { environment ->
-        TerminalExecutionContext(
-            linuxEnvironment = environment,
-            linuxRootfsPath = LinuxEnvironmentPaths.rootfsDir(context, checkNotNull(environment.linuxDistribution)).absolutePath,
-            sharedMounts = SharedFolderMounts.current(),
-        )
-    }
+    val terminalExecutionContext = terminalExecutionContextOverride ?: TerminalExecutionContext.capture(context)
     private val terminalController = RootShellTerminalController(
         logger = logger,
         rootAvailable = rootAvailable,
@@ -209,23 +203,35 @@ internal class AgentLocalTools(
     ): AgentModelClient.ToolResult =
         runCatching {
             if (closed.get()) throw AgentRunCancelledException()
-            val args = JSONObject(toolCall.argumentsJson.ifBlank { "{}" })
-            if (AgentToolRequirements.find(toolCall.name) != null &&
-                AgentToolRequirements.rootDenied(toolCall.name, args, rootAvailable())
+            val rawArgs = JSONObject(toolCall.argumentsJson.ifBlank { "{}" })
+            val resolved = when (val resolution = AgentConsolidatedTools.resolve(toolCall.name, rawArgs)) {
+                is AgentConsolidatedTools.Resolution.Matched -> resolution
+                is AgentConsolidatedTools.Resolution.InvalidSelector -> {
+                    if (!isToolEnabled(toolCall.name)) {
+                        return@runCatching AgentModelClient.ToolResult(
+                            content = errorResult("TOOL_DISABLED", "工具 ${toolCall.name} 已在工具列表中关闭，本次未执行"),
+                        )
+                    }
+                    return@runCatching textResult(errorResult("INVALID_ARGUMENT", resolution.message))
+                }
+            }
+            val effectiveName = resolved.legacyName
+            val args = resolved.legacyArgs
+            if (AgentToolRequirements.find(effectiveName) != null &&
+                AgentToolRequirements.rootDenied(effectiveName, args, rootAvailable())
             ) {
                 return@runCatching textResult(errorResult("ROOT_REQUIRED", "此操作需要 Root 授权，本次未执行"))
             }
-            if (!isToolEnabled(toolCall.name)) {
+            if (!isToolEnabled(toolCall.name) || (effectiveName != toolCall.name && !isToolEnabled(effectiveName))) {
                 return@runCatching AgentModelClient.ToolResult(
                     content = errorResult("TOOL_DISABLED", "工具 ${toolCall.name} 已在工具列表中关闭，本次未执行"),
-                    sensitive = AgentSensitiveToolPolicy.isSensitive(toolCall.name),
                 )
             }
-            deviceToolPermissionError(toolCall.name)?.let { return@runCatching it }
-            memoryToolPermissionError(toolCall.name)?.let { return@runCatching it }
+            deviceToolPermissionError(effectiveName)?.let { return@runCatching it }
+            memoryToolPermissionError(effectiveName)?.let { return@runCatching it }
             if (guiGeneration != null && !guiTools.matchesGeneration(guiGeneration)) {
                 guiTools.clearObservation()
-                if (AgentToolRequirements.requiresFreshObservation(toolCall.name)) {
+                if (AgentToolRequirements.requiresFreshObservation(effectiveName)) {
                     return@runCatching textResult(
                         errorResult(
                             "NO_OBSERVATION",
@@ -234,10 +240,10 @@ internal class AgentLocalTools(
                     )
                 }
             }
-            val preparation = if (AgentToolRequirements.hasForegroundIntentFallback(toolCall.name)) {
+            val preparation = if (AgentToolRequirements.hasForegroundIntentFallback(effectiveName)) {
                 ToolExecutionDecision.Allow
             } else {
-                beforeToolExecution(toolCall.name)
+                beforeToolExecution(effectiveName)
             }
             when (val decision = preparation) {
                 ToolExecutionDecision.Allow -> Unit
@@ -251,7 +257,7 @@ internal class AgentLocalTools(
                     )
                 }
             }
-            when (toolCall.name) {
+            when (effectiveName) {
                 "get_current_context" -> textResult(DeviceContextTool.current(context))
                 "search_apps" -> textResult(appLaunchTools.searchApps(args))
                 "launch_app" -> {
@@ -269,7 +275,7 @@ internal class AgentLocalTools(
                 "browser_use" -> browserUse(args, toolCall.id)
                 "web_search", "fetch_url" -> {
                     if (!browserToolsEnabled()) textResult(errorResult("BROWSER_TOOLS_DISABLED", "请先启用网页搜索、读取与浏览器工具"))
-                    else textResult(webTools.execute(toolCall.name, args))
+                    else textResult(webTools.execute(effectiveName, args))
                 }
                 "observe_screen" -> guiTools.observeScreen(args, guiGeneration)
                 "release_gui" -> {
@@ -299,19 +305,19 @@ internal class AgentLocalTools(
                 "wait_for_package" -> textResult(guiTools.waitForPackage(args))
                 "open_system_panel" -> textResult(guiTools.openSystemPanel(args))
                 in DEVICE_TOOL_NAMES ->
-                    structuredDeviceTools.execute(toolCall.name, args)
+                    structuredDeviceTools.execute(effectiveName, args)
                         ?: textResult(errorResult("UNKNOWN_TOOL", "未知设备工具"))
                 "read_image" -> fileVisionTool { imageTools.readImage(args) }
                 in AgentTerminalToolCatalog.names -> textResult(
                     terminalTool {
-                        if (toolCall.name == "terminal" && args.optString("action").equals("check_root", ignoreCase = true)) {
+                        if (effectiveName == "terminal" && args.optString("action").equals("check_root", ignoreCase = true)) {
                             checkRoot()
                         } else {
-                            terminalController.executeTool(toolCall.name, args)
+                            terminalController.executeTool(effectiveName, args)
                         }
                     },
                 )
-                in AgentFileToolCatalog.names -> textResult(terminalTool { terminalController.fileTool(toolCall.name, args) })
+                in AgentFileToolCatalog.names -> terminalToolResult { terminalController.fileToolResult(effectiveName, args) }
                 "memory_get" -> textResult(memoryGet(args))
                 "memory_write" -> textResult(memoryWrite(args))
                 "skills_list" -> textResult(skillTools.list(args))
@@ -340,12 +346,6 @@ internal class AgentLocalTools(
                     message = throwable.message ?: throwable.javaClass.simpleName,
                 ),
             )
-        }.let { result ->
-            if (result.sensitive || !AgentSensitiveToolPolicy.isSensitive(toolCall.name)) {
-                result
-            } else {
-                result.copy(sensitive = true)
-            }
         }
 
     private fun executeForegroundIntent(toolName: String, action: () -> JSONObject): JSONObject {
@@ -380,14 +380,19 @@ internal class AgentLocalTools(
         } ?: return null
         return AgentModelClient.ToolResult(
             content = errorResult(error.first, error.second),
-            sensitive = toolName in DEVICE_SENSITIVE_READ_TOOL_NAMES ||
-                toolName in DEVICE_SENSITIVE_ACTION_TOOL_NAMES,
         )
     }
 
     private fun terminalTool(block: () -> String): String {
         if (!terminalToolsEnabled()) {
             return errorResult("TERMINAL_TOOLS_DISABLED", "请先启用终端/文件工具")
+        }
+        return block()
+    }
+
+    private fun terminalToolResult(block: () -> AgentModelClient.ToolResult): AgentModelClient.ToolResult {
+        if (!terminalToolsEnabled()) {
+            return textResult(errorResult("TERMINAL_TOOLS_DISABLED", "请先启用终端/文件工具"))
         }
         return block()
     }
@@ -403,13 +408,11 @@ internal class AgentLocalTools(
         if (toolName == "memory_write" && !memoryWritable) {
             return AgentModelClient.ToolResult(
                 content = errorResult("REAL_MEMORY_READ_ONLY", "角色会话的现实记忆只读；剧情请使用角色记忆工具"),
-                sensitive = true,
             )
         }
         if (toolName !in MEMORY_TOOL_NAMES || memoryToolsEnabled()) return null
         return AgentModelClient.ToolResult(
             content = errorResult("MEMORY_DISABLED", "记忆已在设置中关闭"),
-            sensitive = true,
         )
     }
 

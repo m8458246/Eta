@@ -17,10 +17,12 @@ internal object OpenAiEndpointMode {
 
 internal object GeminiEndpointMode {
     const val AI_STUDIO = "ai_studio"
+    const val GENERATE_CONTENT = "generate_content"
     const val VERTEX_AI = "vertex_ai"
 
     fun normalize(value: String?): String = when (value?.trim()?.lowercase()) {
         VERTEX_AI -> VERTEX_AI
+        GENERATE_CONTENT -> GENERATE_CONTENT
         else -> AI_STUDIO
     }
 }
@@ -41,6 +43,9 @@ internal object ProviderSourceTypes {
     const val GEMINI = "gemini"
     const val BAILIAN = "bailian"
     const val DEEPSEEK = "deepseek"
+    const val VOLCENGINE = "volcengine"
+    const val ZHIPU = "zhipu"
+    const val HUNYUAN = "hunyuan"
     const val MOONSHOT = "moonshot"
     const val MIMO = "mimo"
     const val MINIMAX = "minimax"
@@ -177,12 +182,7 @@ internal val ProviderSetting.runtimeProviderType: String
     }
 
 internal val ProviderSetting.typeLabel: String
-    get() = when (this) {
-        is AnthropicProviderSetting -> "Anthropic Messages"
-        is GeminiProviderSetting -> if (isVertexAi) "Vertex AI" else "Gemini Interactions"
-        is OpenAiCompatibleProviderSetting -> "OpenAI-compatible"
-        is CustomProviderSetting -> "Custom OpenAI-compatible"
-    }
+    get() = configuredProtocol.listLabel
 
 internal val ProviderSetting.displayApiKeySummary: String
     get() = when {

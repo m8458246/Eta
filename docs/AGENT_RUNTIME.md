@@ -7,11 +7,12 @@ Eta 的 Agent Runtime 负责把一次用户输入组织为模型回合、工具�
 - `AgentModelClient`：稳定门面、配置与跨进程会话 DTO。
 - `AgentLoop`：单次 run 的状态机，不依赖 Android Service、Room 或 Compose。
 - `AgentPromptBuilder`：系统约束、Skill 索引、历史和当前用户输入。
-- `AgentConversationCodec`：Provider JSON 与稳定会话 DTO 的转换。
-- `AgentToolCatalog` 及分组目录：模型可见的工具 schema，不执行工具。
+- `AgentMessage` 与 `AgentMessageTransforms`：运行时强类型不可变消息模型、带来源归属标识（`ProviderReplayOrigin`：端点 + 服务商 + 模型）的单轮协议原生回放状态（`ProviderReplayState`）及发送前消息归一化（跨协议与同协议跨厂商/跨模型签名隔离、工具调用 ID 字符集与长度重映射、报错工具图片拆分与非视觉模型占位降级）。
+- `AgentConversationCodec`：运行期 `AgentMessage` 与稳定会话 DTO 的转换边界（剔除瞬态图片、思考签名与回放载荷）。
+- `AgentToolCatalog` 及 `AgentToolDefinition`：模型可见的工具 schema 目录与模型层内部统一的不可变工具定义，不执行工具。
 - `AgentTraceFormatter`：只生成可展示、可记录的脱敏摘要。
 - `AgentWebTools`：公开网页搜索、匿名 HTTP 正文读取与当前 run 的分页快照；不占用会话 WebView。
-- `AgentProviderClient`：OpenAI-compatible、Anthropic 与 Gemini Interactions 协议边界。
+- `AgentProviderClient` 与 `ProtocolCompat`：声明式协议/厂商兼容特征定义，以及 `provider/{anthropic,openai,gemini}` 下按 `Provider / Request / Stream` 分层的协议边界。
 - `AgentRunController`：取消、暂停和 steering 队列。
 - `AgentRuntimeSession`：每个 run 自持 reply channel，并保证唯一最终结果。
 - `AgentRuntimeRunExecutor`：从 Skill/工具初始化到模型执行、资源清理和终态提交的统一异常边界。
@@ -53,7 +54,7 @@ pending steering
 - 入口请求只能缩小工具能力，不能自行授权。Runtime 在开始 run 时裁剪配置，在每次浏览器、终端和设备工具执行前重新读取用户开关，并在 thinking 关闭时移除自定义请求体中的 reasoning/thinking 覆盖字段。
 - 设备工具分为直达工具、敏感读取工具和敏感操作工具，当前均默认开启。Runtime 在每次执行前重新读取用户开关；开关允许且参数符合工具 Schema 后即可执行，不再匹配用户原话，也不维护关键包、系统应用或 Settings key 黑名单。
 - 微信发送不提供专用工具、参数协议或额外策略层，完全使用通用 GUI 工具观察和操作微信界面。
-- 通知、短信验证码、Wi‑Fi 凭据、日志及设置读写返回的原始值属于瞬时敏感工具数据。当前模型回合可以使用原始值，但持久 transcript 会同时替换对应工具参数和结果，避免进入会话数据库或后续 IPC。
+- 工具调用的参数与结果完整保留在本机私有会话数据库（`eta.db`）的持久 transcript 中，以保证多轮上下文连续与前缀缓存稳定；运行日志与界面时间线摘要仍只记录脱敏统计，不暴露原始载荷，瞬时图片与 Provider 思考签名不写入持久记录。
 
 助理入口的 `assistant_screen_context` 是有界、可选的单次运行字段；旧入口缺失时按空内容处理。应用原始内容只保留在当前用户消息的临时元数据中，并在发给 Provider 时投影为数据文本。稳定会话编码和压缩摘要输入不包含该元数据，用户原话保持不变。截图仍使用既有图片传输协议。
 
@@ -63,7 +64,7 @@ pending steering
 
 ## 多会话并行与 GUI 控制权
 
-会话持有历史，run 持有一次执行。App 聊天、手动压缩和回复改写共享同会话单写约束；原有排队、插话和停止仍由用户选择。主聊天对纯文本或文件引用发起插话时，通过 `MSG_STEER` 直接写入当前活动 run 的 `AgentRunController.steer`，不中断正在执行中的模型请求或工具批次，并在下一回合安全边界将补充指令（`_eta_steering`）追加到上下文末尾以保留前缀缓存；仅当当前 run 不可接纳（如压缩中或已进入终态提交）或消息包含图片时，保留在队首等待当前 run 完成后优先发出。主动停止仅由停止按钮触发。Runtime 在物化图片前登记 run 与会话占用，重复活动 run 不重新执行，超出准入上限明确失败，限制集中在 `RuntimeRunRegistry`。准备、等待 GUI、暂停和提交中的任务都计入活动集合，没有额外的全局任务排队。系统助手入口保留各自回传及入口内取消行为。
+会话持有历史，run 持有一次执行。App 聊天、手动压缩和回复改写共享同会话单写约束；原有排队、插话和停止仍由用户选择。主聊天对纯文本或文件引用发起插话时，通过 `MSG_STEER` 直接写入当前活动 run 的 `AgentRunController.steer`，不中断正在执行中的模型请求或工具批次，并在下一回合安全边界将补充指令（`AgentUserTurnOrigin.STEERING`）追加到上下文末尾以保留前缀缓存；仅当当前 run 不可接纳（如压缩中或已进入终态提交）或消息包含图片时，保留在队首等待当前 run 完成后优先发出。主动停止仅由停止按钮触发。Runtime 在物化图片前登记 run 与会话占用，重复活动 run 不重新执行，超出准入上限明确失败，限制集中在 `RuntimeRunRegistry`。准备、等待 GUI、暂停和提交中的任务都计入活动集合，没有额外的全局任务排队。系统助手入口保留各自回传及入口内取消行为。
 
 GUI 工具在执行前自动取得控制权，跨模型回合保留，覆盖观察、推理、动作和验证。其他任务按 FIFO 等待，等待可取消；取得控制权后再次检查权限。零参数 `release_gui` 结束调用 run 的操作阶段，正常结束、失败和取消也会收尾；当前底层动作退出后才向下一任务交接。取得控制权先于助手面板关闭等前台副作用，流式工具名称事件只用于展示。
 
@@ -71,7 +72,7 @@ GUI 工具在执行前自动取得控制权，跨模型回合保留，覆盖观�
 
 浮窗绑定当前 GUI 控制权，后台任务事件不会覆盖它；执行通知按全部活动任务聚合。UI 选择只决定当前展示对象，后台续发从目标会话及默认模型解析配置。删除运行中会话先取消、保存并确认结果，再删除；结果不完整或保存失败则保留会话。
 
-开启“后台虚拟屏执行”且设备具备 Root 或 LSPosed `system_server` 增强、通过焦点与输入法能力校验时，`launch_app` 与 `open_uri` 默认采用智能画布分流（`display=auto`）：若目标应用已处于物理主屏前台或属于系统桌面/SystemUI，则直接在物理主屏操作，避免抽走用户正在注视的 Task；跨应用委托任务则自动在受信任后台虚拟屏启动，后续 `observe_screen`、节点动作、坐标手势与文本输入通过当前 run 的活动画布路由到该虚拟屏。虚拟屏保留自身窗口焦点，但不抢占系统顶层焦点，输入法策略为隐藏；设备不满足创建条件时采用主屏。后台虚拟屏运行期间不绘制物理主屏边缘流光，状态胶囊右侧嵌入 `18×32.dp` 实时微缩取景器，点击胶囊可原地展开画廊装裱视窗进行实时预览、直接触控接管或一键全屏投射。模型在后台虚拟屏完成前置操作、到达付款确认/二维码/结果页时可调用 `present_to_user`，将虚拟屏内的 RootTask 原位平滑迁移回物理主屏。
+开启“后台虚拟屏执行”且设备具备 Root 或 LSPosed `system_server` 增强、通过焦点与输入法能力校验时，`launch_app` 与 `open_uri` 默认采用智能画布分流（`display=auto`）：若目标应用已处于物理主屏前台或属于系统桌面/SystemUI，则直接在物理主屏操作，避免抽走用户正在注视的 Task；跨应用委托任务则自动在受信任后台虚拟屏启动，后续 `observe_screen`、节点动作、坐标手势与文本输入通过当前 run 的活动画布路由到该虚拟屏。虚拟屏保留自身窗口焦点，但不抢占系统顶层焦点，输入法策略为隐藏，且带 `FLAG_DESTROY_CONTENT_ON_REMOVAL` 以确保未显式移交的后台任务在虚拟屏释放时直接清理而不弹出打断主屏；设备不满足创建条件时采用主屏。后台虚拟屏运行期间不绘制物理主屏边缘流光；浮窗支持自由拖拽、左右侧边磁吸为微缩画中画挂件及贴边半隐为光刃耳标（首次未自定义位置时，顶中胶囊短暂提示后自动滑向右上侧边微缩挂件以让出应用顶栏），点击可连续放大展开画廊装裱视窗进行实时预览、直接触控接管或一键全屏投射。模型在后台虚拟屏完成前置操作、到达付款确认/二维码/需用户查看或接管的页面时可调用 `present_to_user`，先将目标虚拟屏上的 RootTask 原位平滑迁移回物理主屏，再释放虚拟屏。
 
 `launch_app` 的 `ok=true` 表示启动请求已提交。工具在有界时间内查询目标显示屏的窗口，`launch_status=window_observed` 表示已观察到目标包的窗口，`unconfirmed` 表示尚未确认；`window_observation` 保留查询状态与实际窗口信息。确认不要求窗口抢占输入焦点，也不要求应用提供可操作节点。未确认时先观察画布，不立即重复启动。运行中的虚拟屏被移除或桥接进程退出后，旧观察失效，后续 GUI 工具返回 `DISPLAY_UNAVAILABLE`，不会悄悄把旧坐标转用于主屏。
 
@@ -95,7 +96,7 @@ Provider 默认基础提示词将 Eta 定义为运行在 Android 设备上的 AI
 
 Runtime 独立于人格设定提供模型信息，以“当前配置的模型”标注 `ModelConfig.model` 的实际值，随本次运行配置更新，不使用模型显示名或历史消息推断当前模型，也不据此推断部署版本、知识截止日期或能力。通用交流规则要求日常问答直接回答、仅在缺少关键参数时澄清、按用户需求调整详略，并如实交代工具操作结果；个性化分析区分事实与推测，不根据零散记录断言性格、动机或心理状态。工具、记忆与 Skills 等系统规则仍按运行时条件追加。
 
-OpenAI-compatible Provider 可在配置页选择 `Chat Completions` 或 `Responses API`。新安装和重置后的内置 OpenAI 默认使用 Responses；数据库中已有 Provider 不会被默认值覆盖。自定义 Provider 和其他内置 Provider 默认仍使用 Chat Completions。
+内置提供商按各厂商官方按量端点能力设定初始协议：`Anthropic`、`DeepSeek`、`Kimi` 与 `MiniMax` 默认使用 `Anthropic Messages`（跨厂商协议选择器按 `Anthropic Messages / OpenAI Responses / OpenAI Chat Completions` 排序）；`OpenAI`、`xAI`、`火山方舟`、`智谱 AI` 与 `腾讯混元` 默认使用 `OpenAI Responses`；`Gemini` 默认使用原生 `Interactions`；其余内置及自定义 Provider 默认使用 `Chat Completions`。上述默认值仅作用于新安装与“重置内置提供商”，数据库中已有 Provider 不会被覆盖；在配置页切换协议时，若当前 `Base URL` 仍属于该内置提供商的已知官方默认地址，会自动同步替换为目标协议的官方按量地址，自定义中转或专属空间地址保持不变。部分内置厂商的 Anthropic 兼容路径未实现 `/v1/models`，仅当配置严格匹配其官方 Anthropic 默认地址且返回 404 时，远端目录拉取会在同主机回退请求对应的 OpenAI `/models` 端点。
 
 Provider 的认证方式与模型协议分别保存。API Key 保留既有兼容路径；Codex 和 Grok 订阅使用显式连接配置，固定官方地址与协议。OpenAI 使用 Codex 公共客户端的 PKCE 授权，回调监听 `127.0.0.1:1455/auth/callback`；xAI 使用设备码轮询。系统浏览器承载授权，Agent 内置 WebView 不参与账号登录。两种流程均支持取消，回调监听在结束后关闭。
 
@@ -111,13 +112,13 @@ OpenAI 初始预设仅包含 GPT-6.1 Sol、GPT-6 Luna 和 GPT-6 Astra，用于�
 
 目录结果携带连接配置快照和非敏感的登录代次，读取结束及同步提交前均校验，模型页离开时取消读取。同步时匹配模型保留本地 ID 和用户覆盖值，自动模型标记为远端来源，并清理远端已移除的自动模型；手动配置保留。预设更新只清理旧预设并补入尚未同步连接的新预设，不覆盖远端模型，也不在保存空连接时重新填充。Grok 目录按实际推理标识、隐藏字段与明确声明的推理档位解释，不接受其中的地址或凭据覆盖；协议筛选与订阅连接共用同一配置，接受 `apiBackend` / `api_backend` 声明的 Responses 模型，缺省或 null 沿用连接协议。全部可见模型声明其他协议时明确报错，不把协议不兼容当作空目录。
 
-提供商目录从固定的 `models.dev/api.json` 读取公开元数据，应用内另有随 APK 打包的压缩快照；在线目录通过大小限制、协议和 HTTPS 地址校验后原子缓存，读取失败时使用缓存或快照。目录只列出 Eta 可按 Chat Completions 接入且具有文本输出与工具调用能力的候选模型；读取目录不发送已保存的 API Key。用户选择模型并核对完整 Base URL 后，导入为默认停用、无 API Key 的自定义提供商；后续密钥由用户为该地址填写，已保存的模型和当前选择不随目录刷新改写。
+提供商目录从固定的 `models.dev/api.json` 读取公开元数据，应用内另有随 APK 打包的压缩快照；在线目录通过大小限制、协议和 HTTPS 地址校验后原子缓存，读取失败时使用缓存或快照。目录覆盖 `Anthropic Messages`、`OpenAI Responses`、`OpenAI Chat Completions` 与标准 `Gemini GenerateContent` 四类协议（含同主机单模型协议与路径分流），同步导入 `reasoning_options` 思考档位、`limit.output` 最大输出及 `interleaved.field` 推理回放字段，仅保留具有文本输出与工具调用能力的活跃模型；读取目录不发送已保存的 API Key。用户选择模型并核对完整 Base URL 后，导入为默认停用、无 API Key 的提供商；后续密钥由用户为该地址填写，已保存的模型和当前选择不随目录刷新改写。
 
 Chat Completions 在协议边界把当前上下文中的全部 `system` 内容按原顺序合并为首条唯一系统消息，兼容要求系统消息只能位于开头的模型 Chat Template。Responses 则把完整的 `system`/`developer` 上下文投影到 `instructions`，并将持久历史重建为带 `type: "message"` 的 input Items。
 
 Chat Completions 流式工具调用按 `index` 聚合，后续空 ID 不覆盖已经收到的有效 ID。响应结束时为缺失或冲突的 ID 分配响应级唯一值，并避让原历史、实际出站消息和本响应的既有 ID；工具结束事件与最终调用使用同一 ID。旧历史中的重复 ID 仅在出站副本中修复：调用批次和紧邻的工具结果必须完整且能一一配对，调用与结果同步改名，同一输入重复发送时保持一致。配对有歧义或跨消息边界时保留原记录；出站修复不改写持久历史，也不删除结果或重新执行工具。
 
-Responses 请求固定使用 `stream:true`、`store:false`，不发送 `previous_response_id`。Runtime 在同一次 run 的工具回合之间精确回放 Provider 返回的完整 output Items；因此 encrypted reasoning、服务端工具状态等 opaque 数据只存在于内存，不进入 IPC transcript、Room、日志或运行归档。持久会话只保留规范化回答、可见推理内容和 Eta 工具记录，后续 run 由这些稳定数据重新构建上下文。
+Responses 请求固定使用 `stream:true`、`store:false`，不发送 `previous_response_id`；非订阅连接在启用标准推理时自动请求 `include: ["reasoning.encrypted_content"]`，并在携带稳定会话标识时附加不超过 64 字符的 `prompt_cache_key` 提升前缀缓存命中率，工具返回图片直接编码进多模态 `function_call_output`。Runtime 在同一次 run 的工具回合之间精确回放 Provider 返回的完整 output Items；因此 encrypted reasoning、服务端工具状态等 opaque 数据只存在于内存，不进入 IPC transcript、Room、日志或运行归档。持久会话只保留规范化回答、可见推理内容和 Eta 工具记录，后续 run 由这些稳定数据重新构建上下文。
 
 兼容接口若在 `response.completed` 中省略 `output` 或返回空数组，Runtime 只使用同一 SSE 流中已经收到的标准文本、推理摘要和函数调用增量完成当前轮次；非空终态始终是权威结果，且本地恢复结果不会冒充 Provider 的 opaque output Items。
 
@@ -125,15 +126,15 @@ OpenAI 请求按当前模型能力配置编码思考档位，不另行维护请�
 
 推理界面展示 Provider 返回的可见推理内容，不由 Eta 生成或补写。Responses 支持 `reasoning_summary_text.delta` 和 `reasoning_text.delta`；终态读取 reasoning item 的 `summary[]` 与 `content[].reasoning_text`，并兼容旧接口的单字段 `reasoning_text`。标准内容与旧字段同时存在时不重复追加，终态仍按 item 和内容块身份校准流式结果。Responses 只对精确命中官方目录且未被远端显式标记为 `reasoning:false` 的模型补齐推理能力，不会因 Endpoint 类型而假定所有模型支持推理。
 
-Chat Completions 消费 `reasoning_content`，并兼容 `reasoning` 和 `reasoning_details` 中的可见文本或摘要；同一分片同时包含多种表示时只显示一次。Anthropic 消费 `content_block_start` 中已有的文字及后续 `thinking_delta` / `text_delta`，思考签名和加密内容不作为文字展示。各协议共用 SSE 分帧，支持多行 `data:`、注释心跳和 UTF-8；正文、思考、工具的解释仍由各自 Provider 负责。Chat 在 `finish_reason` 到达时结束可见块，再接收用量与 `[DONE]`；Responses 和 Anthropic 收到各自终态事件后立即收尾，不等待连接关闭。缺少合法终态或 Anthropic 可见/工具块未闭合时返回未完成错误。
+Chat Completions 消费 `reasoning_content`，并兼容 `reasoning`、`reasoning_text` 和 `reasoning_details` 中的可见文本或摘要；同一分片同时包含多种表示时只显示一次，并在同轮多步工具调用中按源回放结构化 `reasoning_details`（含 `reasoning.encrypted`）或原始推理字段。Anthropic 消费 `content_block_start` 中已有的文字及后续 `thinking_delta` / `text_delta`，思考签名和加密内容不作为文字展示。各协议共用 SSE 分帧，支持多行 `data:`、注释心跳和 UTF-8；正文、思考、工具的解释仍由各自 Provider 负责。Chat 在 `finish_reason` 到达时结束可见块，再接收用量与 `[DONE]`；Responses 和 Anthropic 收到各自终态事件后立即收尾，不等待连接关闭。缺少合法终态或 Anthropic 可见/工具块未闭合时返回未完成错误。
 
-Anthropic 工具回合会在当前 run 的模型上下文中按原顺序回传思考块、签名及加密块，供工具结果继续使用；这些 Provider 专用块不进入持久会话。签名待回传时沿用上一轮的系统提示与工具目录并保持原始上下文，自动压缩延后到签名回合完成，强制压缩则明确报错；工具执行仍按实时权限校验。工具回合完成后的上下文压缩会清除旧签名。
+Anthropic 工具回合会在当前 run 的模型上下文中按原顺序回传思考块、签名及加密块，供工具结果继续使用；这些 Provider 专用块不进入持久会话。`thinking.display = "summarized"` 与“工具回合思考块必须携带非空签名”的严格校验由 `ProtocolCompat` 限定为官方 Anthropic 端点，第三方兼容端点在返回签名时原样回传，返回无签名思考块时亦保留文本回传。工具结果原生支持内联图片，若报错结果（`is_error=true`）附带图片则按协议约束将图片拆到同轮全部 `tool_result` 块之后，且缓存断点自动避开仅存活一轮的瞬态观察图片；DeepSeek Anthropic 兼容端点采用服务端自动前缀缓存，不发送 `cache_control` 断点，且 DeepSeek 与 Moonshot 的 Anthropic 端点使用 `thinking: { type: "enabled" }` 配合 `output_config.effort`（DeepSeek 默认按 64,000 输出上限封顶）。签名待回传时沿用上一轮的系统提示与工具目录并保持原始上下文，自动压缩延后到签名回合完成，强制压缩则明确报错；工具执行仍按实时权限校验。工具回合完成后的上下文压缩会清除旧签名。
 
 Chat Completions、Responses、Anthropic Messages 与 Gemini Interactions 在 Provider 边界统一投影为带 `round + block index` 身份的正文、思考和工具块。Responses 额外使用 `item_id/output_index/content_index` 区分同一轮中的多个 output item；Chat Completions 在 delta 类型切换时创建新块；Anthropic 直接保留 `content_block.index`，Gemini 使用 step index。正文、思考或工具不会跨越块身份回填；终态校准或引用补齐仅更新对应正文块，不用整轮聚合正文覆盖最后一个块。
 
 服务端网页搜索为独立开关，默认关闭。OpenAI-compatible Responses 开启后请求增加 `web_search` 托管工具；搜索开始和结束作为独立运行事件投影到 UI，不进入 Eta 本地工具执行器。实际启用托管搜索时，模型目录不再公开本地 `web_search` 函数；`fetch_url` 与 `browser_use` 仍按本地 `browserTools` 开关提供。托管搜索不受本地 `browserTools` 开关控制。Anthropic 和 Chat Completions 不启用该开关，也不会收到 Responses 工具字段。最终回答中的 `url_citation` 会去重并转换为可点击 Markdown 引用；偏移无效时降级为回答末尾的来源列表。当前不接入 file search、code interpreter、Provider 托管 MCP 或其他托管工具。
 
-Gemini 提供 Google AI Studio（默认）与 Google Cloud Vertex AI 两种接入平台，均使用 `x-goog-api-key`。AI Studio 走原生 Interactions API，固定 `stream:true`、`store:false`，由 Eta 提供完整输入。各 `step.start/delta/stop` 按 index 累积，只有 `interaction.completed` 明确进入 `requires_action` 后，完整的函数调用才交给本地执行器。
+Gemini 提供 Google AI Studio 原生 `Interactions`（默认）、标准 `/v1beta` `GenerateContent`（同时适用于 AI Studio 与 `@ai-sdk/google` 兼容网关）以及 `Google Cloud Vertex AI` 三种协议，均使用 `x-goog-api-key`。AI Studio `Interactions` 固定 `stream:true`、`store:false`，由 Eta 提供完整输入；各 `step.start/delta/stop` 按 index 累积，只有 `interaction.completed` 明确进入 `requires_action` 后，完整的函数调用才交给本地执行器。标准 `GenerateContent` 请求 `models/{model}:streamGenerateContent?alt=sse`，自动区分 Gemini 3+/4+/Gemma 4 的离散 `thinkingLevel` 与 Gemini 2.5 的 `thinkingBudget`（无思考模型不附带 `thinkingConfig`），并在同轮工具循环内原样保留 `thoughtSignature` 与无签名调用回放。
 
 Vertex AI 对话使用标准项目端点的 `streamGenerateContent?alt=sse`，支持 Gemini 4 系列。官方地址使用 Project ID 或项目编号，`global`、`us`、`eu` 和单区域使用对应的官方主机。自定义 HTTPS 代理保持配置的域名。聊天和 `:countTokens` 连接测试都直接请求配置的路由，拒绝 HTTP 重定向。连接测试使用当前启用的选中模型或新建连接对应地域的预设。Google Search 托管工具开关仅用于 AI Studio，Vertex AI 对话使用 Eta 的本地网页搜索，与本地函数共用工具目录。
 
@@ -151,17 +152,17 @@ Gemini Google Search 在用户开启且模型已确认支持时生效。搜索�
 
 模型流使用独立的 HTTP 配置：连接等待 15 秒、写入等待 30 秒、读取等待 5 分钟；读取限制针对等待新数据，不是整个任务的总时限。MCP、模型列表与下载继续沿用各自配置。模型 HTTP 客户端关闭底层连接自动重试，模型回合的有限重试统一由 Loop 编排。
 
-连接中断、超时、提前 EOF、暂时限流和部分服务端错误最多重试 3 次，依次等待 2、4、8 秒；每个成功的模型回合重新获得独立预算。认证、额度、计费、证书、协议格式等非暂时性失败不自动重试。重试等待可取消，并遵守暂停检查点；排队的 steering 留到当前回合及工具批次完成后处理。
+连接中断、超时、提前 EOF、暂时限流和部分服务端错误最多重试 8 次，指数退避依次等待 2、4、8、16 秒并封顶 30 秒；每个成功的模型回合重新获得独立预算。认证、额度、计费、证书、协议格式等非暂时性失败不自动重试。重试等待可取消，并遵守暂停检查点；排队的 steering 留到当前回合及工具批次完成后处理。
 
 失败尝试不提交 assistant history，不执行其中的本地工具调用；前面完成的工具结果、当前回合的工具 schema 和截图在重试期间保持不变。重试使用新的展示轮次，失败的半截输出留在运行轨迹并标注重试，后续输出不会拼接到旧块；最终推理摘要不包含被替换的失败尝试。重试事件通过既有 IPC、checkpoint 和归档编码保存，恢复回放不会重新执行工具。若 Provider 已报告托管工具开始执行，本次失败不自动重试，避免重复触发服务端操作。
 
 ## MCP 工具
 
-Eta 直接作为 MCP 客户端连接远程 Streamable HTTP 服务器，不把协议能力绑定到某个模型 Provider。当前优先使用 `2026-07-28` 无状态协议，并兼容需要 `initialize` 与 session 的 `2025-11-25` 服务；只接入 `tools/list` 和 `tools/call`，暂不支持 Resources、Prompts、Tasks、stdio、OAuth、交互式补充输入或 Provider 托管 MCP。
+Eta 直接作为 MCP 客户端连接远程 Streamable HTTP 服务器，不把协议能力绑定到某个模型 Provider。当前优先使用 `2026-07-28` 无状态协议，并兼容需要 `initialize` 与 session 的 `2025-11-25` 服务；接入 `tools/list`、`tools/call` 以及基于 OAuth 2.1 授权码 + PKCE 的认证流程（支持 RFC 9728 / RFC 8414 / OIDC Discovery、RFC 7591 动态客户端注册、RFC 8707 Resource Indicators、RFC 9207 `iss` 校验与 RFC 7009 撤销），暂不支持 Resources、Prompts、Tasks、stdio、交互式补充输入或 Provider 托管 MCP。
 
-工具默认关闭，服务器也可整体停用。添加服务器时先发现并缓存工具目录，用户再逐项启用；未标记只读的工具需要额外确认。现代服务的目录按 `ttlMs` 到期并在下次 run 前刷新，legacy 目录由用户手动刷新。工具发现遵循 MCP 游标分页规范（将 `nextCursor` 视为不透明字符串，仅在字段缺失或为 `null` 时结束），单服务器支持最多 2048 个工具、64 页与 200 万字符目录预算，并通过分块表持久化超大工具目录；若仍触及保护上界或检测到重复游标，会记录截断原因并在界面明确提示，不静默丢弃。每次 run 开始时一并冻结启用目录与 Bearer Token，并生成带服务器命名空间的模型工具名，因此后续设置变化不会改变正在执行的 schema 或账户。Eta 不因 `$ref`、组合关键字、条件关键字等复杂 Schema 禁用工具，而是保留参数声明，由 Provider 适配其接口格式，实际参数交给 MCP 服务解释；现代 Streamable HTTP 的 `x-mcp-header` 参数会同步映射为请求头。
+工具默认关闭，服务器也可整体停用。添加服务器时先发现并缓存工具目录，用户再逐项启用；未标记只读的工具需要额外确认。现代服务的目录按 `ttlMs` 到期并在下次 run 前刷新，legacy 目录由用户手动刷新。工具发现遵循 MCP 游标分页规范（将 `nextCursor` 视为不透明字符串，仅在字段缺失或为 `null` 时结束），单服务器支持最多 2048 个工具、64 页与 200 万字符目录预算，并通过分块表持久化超大工具目录；若仍触及保护上界或检测到重复游标，会记录截断原因并在界面明确提示，不静默丢弃。每次 run 开始时一并冻结启用目录与 Bearer Token，并生成带服务器命名空间的模型工具名，因此后续设置变化不会改变正在执行的 schema 或账户。单次 run 启用工具数在 64 个以内时直接展开到模型工具数组；超过 64 个时自动切入按需目录模式（仅下发 `mcp_search_tools` 与 `mcp_call_tool` 两个元工具，附带已启用服务器摘要并在设置页提示），既避免触碰主流 Provider 的 128 工具硬上限，也确保全部启用工具可达（单次 run 目录保护上界为 4096 个）。Eta 不因 `$ref`、组合关键字、条件关键字等复杂 Schema 禁用工具，而是保留参数声明，由 Provider 适配其接口格式，实际参数交给 MCP 服务解释；现代 Streamable HTTP 的 `x-mcp-header` 参数会同步映射为请求头。
 
-MCP 地址由用户直接配置，HTTP、HTTPS、局域网与本机地址使用同一条连接链路，并沿用共享 OkHttp 客户端的默认重定向和超时行为；HTTP 会明文传输 Token、工具参数和结果。Bearer Token 通过 Android Keystore 加密后保存在本机。MCP 原始参数与结果只在当前回合使用，持久 transcript、运行 checkpoint 和归档只保留脱敏记录；文本、结构化结果、图片、分页次数和单次 run 工具数仍有独立预算，不支持或超出预算的结果会携带明确标记。取消 run 会立即封闭新调用并关闭在途 HTTP 请求，legacy session 的释放只做异步 best-effort，不阻塞取消线程。
+MCP 地址由用户直接配置，HTTP、HTTPS、局域网与本机地址使用同一条连接链路，并沿用共享 OkHttp 客户端的默认重定向和超时行为；HTTP 会明文传输 Token、工具参数和结果（OAuth 发现、授权、换码与注册端点在非 loopback 主机上强制要求 HTTPS）。Bearer Token 与 OAuth 凭据（含 `access_token`、`refresh_token` 与可选 `client_secret`）均通过 Android Keystore 密文保存在本机；OAuth 访问令牌临近过期或遇到 401 时按服务器串行单飞静默刷新，失效时返回明确重授权提示。MCP 原始参数与结果只在当前回合使用，持久 transcript、运行 checkpoint 和归档只保留脱敏记录；文本、结构化结果、图片、分页次数和单次 run 工具数仍有独立预算，不支持或超出预算的结果会携带明确标记。取消 run 会立即封闭新调用并关闭在途 HTTP 请求，legacy session 的释放只做异步 best-effort，不阻塞取消线程。
 
 ## 长期记忆
 
@@ -252,11 +253,11 @@ Shell 子进程在校验失败或取消时可能提前关闭输入管道，执�
 
 ## 个人上下文与一方应用操作
 
-工具页将“个人上下文”和“系统与应用操作”分组展示：前者查找和理解用户信息，后者修改日历、闹钟、便签和系统状态。分组描述产品职责，权限仍沿用设备直达、敏感读取、敏感操作等独立开关。模型直接调用领域工具，基本应用操作不依赖 Skills。
+工具页将“设备直达”和“个人数据直达”按领域收口展示：设备直达提供 `device_info`、`device_control`、`calendar`、`alarm`、`note` 五个入口；个人数据直达提供 `personal_search`、`personal_activity`、`read_credentials`、`read_personal_item`、`summarize_bills` 五个入口。底层权限仍由 `AgentConsolidatedTools` 逐子动作映射到设备直达、敏感读取、敏感操作、设备能力与 MCP 分级，在目录投影时自动收窄判别器 `enum` 并裁剪无归属参数，执行前再次按解析后的子动作校验。
 
 ### 个人上下文
 
-模型目录使用 `search_notes`、`search_system_memories`、`search_bills`、`search_flights` 等明确入口，不公开 `personal_context(action, source)` 万能工具。旧 `search_coloros_notes`、`search_coloros_memories` 名称只在执行层兼容，不重复出现在模型目录中。合同分别见 [AgentPersonalSearchToolCatalog](../app/src/main/kotlin/io/github/mangi/eta/agent/model/AgentPersonalSearchToolCatalog.kt) 和 [AgentDeviceToolCatalog](../app/src/main/kotlin/io/github/mangi/eta/agent/model/AgentDeviceToolCatalog.kt)。
+模型目录通过按职责划分的领域工具公开个人数据与一方应用能力：`calendar` 独占日历检索与读写，`note` 独占便签检索与读写，`alarm` 独占闹钟与计时器，`personal_search` 聚合通知历史、状态栏通知、短信、通讯录、通话、相册/媒体/文件、剪贴板、订单、账单、待办、出行与系统记忆等只读数据源，`personal_activity` 聚合应用使用、健康、位置与设备环境，`read_credentials` 聚合短信验证码与 Wi-Fi 密码，`read_personal_item` 与 `summarize_bills` 保持独立入口。既有拆分子工具名保留在执行层、轨迹摘要与历史禁用开关兼容链路中，不再重复出现在模型目录中。合同见 [AgentConsolidatedTools](../app/src/main/kotlin/io/github/mangi/eta/agent/tool/AgentConsolidatedTools.kt)、[AgentDeviceToolCatalog](../app/src/main/kotlin/io/github/mangi/eta/agent/model/catalog/AgentDeviceToolCatalog.kt) 和 [AgentPersonalSearchToolCatalog](../app/src/main/kotlin/io/github/mangi/eta/agent/model/catalog/AgentPersonalSearchToolCatalog.kt)。
 
 - 媒体、文件、联系人、短信、通话、录音和便签等原始来源使用类型化 Provider 查询；日程读取使用 Calendar Provider。固定 URI、字段与参数由执行器管理，不向模型开放 SQL 或任意 Provider。
 - `search_media`、`search_files` 默认按原始来源检索名称，`match=content` 查询 ColorOS 内容索引。`search_notes` 优先读取原始便签；来源不可用时可返回明确标记的历史索引，`current_only=true` 禁止这种回退。空游标接口与零条记录分别处理。
@@ -364,13 +365,13 @@ App 按上次成功提交的内容比较会话变更，只更新变化的元数�
 
 摘要一次发送历史并生成带有归档标识（如 `fold-1`）、覆盖轮次范围、关键实体线索及检索提示的结构化摘要，不按估算大小分片或网络重试（上述单次隔离退回除外）。请求设置覆盖连接、服务端处理和流式读取的总超时，SSE 心跳不能无限延长等待。只有完整、有界且实际序列化文本缩小的摘要才提交；溢出、空摘要、截断、过滤、工具调用、超时或取消均保留原文，不提交半成品。
 
-摘要作为带有明确说明的 assistant 历史保存，不提升为系统指令；压缩事件单独记录压缩请求自身的输入、命中、缓存写入、输出用量与归档标识，并在用量统计中与普通对话轮次、子智能体用量分别展示，不混入普通轮次的缓存命中统计。成功后重建模型上下文，保留系统约束及近期规范化消息；被压缩的原文始终保留在完整脱敏历史中，不用摘要覆盖。Responses 的旧 opaque output Items 不跨越压缩边界，也不跨 run、跨 Provider 持久化。
+摘要作为带有明确说明的 assistant 历史保存，不提升为系统指令；压缩事件单独记录压缩请求自身的输入、命中、缓存写入、输出用量与归档标识，并在用量统计中与普通对话轮次、子智能体用量分别展示，不混入普通轮次的缓存命中统计。成功后重建模型上下文，保留系统约束及近期规范化消息；被压缩的原文始终保留在完整持久历史中，不用摘要覆盖。Responses 的旧 opaque output Items 不跨越压缩边界，也不跨 run、跨 Provider 持久化。
 
-上下文替换快照保存版本、操作标识、用户轮次和覆盖的 transcript 边界。完整工具批次的脱敏 transcript 独立写入在途检查点；快照先落盘，再替换运行上下文。快照后产生的增量在恢复时按边界接回，避免崩溃后遗漏已完成步骤。终态结果和归档保留完整 transcript 与快照；批量 drain 每批只列出有限条结果和引用，客户端校验 run 与 handoff 归属后单独读取完整结果。App 串行提交历史、模型投影及已应用标记，成功落盘后才 ACK。未确认结果和待导入归档不按年龄或数量淘汰。
+上下文替换快照保存版本、操作标识、用户轮次和覆盖的 transcript 边界。完整工具批次的持久 transcript 独立写入在途检查点；快照先落盘，再替换运行上下文。快照后产生的增量在恢复时按边界接回，避免崩溃后遗漏已完成步骤。终态结果和归档保留完整 transcript 与快照；批量 drain 每批只列出有限条结果和引用，客户端校验 run 与 handoff 归属后单独读取完整结果。App 串行提交历史、模型投影及已应用标记，成功落盘后才 ACK。未确认结果和待导入归档不按年龄或数量淘汰。
 
-对话提供 `conversation_history` 工具，搜索或按索引展开当前会话的完整脱敏原文（App 会话读取持久化 `journal` 与当前 `transcript`，无持久会话的入口读取本次运行历史与当前 `transcript`）。工具由 Runtime 绑定会话身份，模型不能指定其他会话；按 `query` 检索长消息时返回围绕命中位置的聚焦片段及位置元数据，按 `message_index` 与 `offset` 可继续展开完整消息。它不依赖 MEMORY.md 开关，也不向模型暴露数据库路径。摘要仍然有损，历史工具让模型能按需核对摘要省略的细节；完整存储不代表每次请求都把所有历史塞入模型窗口。编辑或删除旧轮次时，若目标轮次位于已有上下文摘要之后则保留该摘要并同步裁剪完整历史，仅在回溯到摘要覆盖范围内或使摘要失效时才从完整历史重建对应前缀，旧版本已缺失的前缀沿用明确提示。
+对话提供 `conversation_history` 工具，搜索或按索引展开当前会话的完整持久原文（App 会话读取持久化 `journal` 与当前 `transcript`，无持久会话的入口读取本次运行历史与当前 `transcript`）。工具由 Runtime 绑定会话身份，模型不能指定其他会话；按 `query` 检索长消息时返回围绕命中位置的聚焦片段及位置元数据，按 `message_index` 与 `offset` 可继续展开完整消息。它不依赖 MEMORY.md 开关，也不向模型暴露数据库路径。摘要仍然有损，历史工具让模型能按需核对摘要省略的细节；完整存储不代表每次请求都把所有历史塞入模型窗口。编辑或删除旧轮次时，若目标轮次位于已有上下文摘要之后则保留该摘要并同步裁剪完整历史，仅在回溯到摘要覆盖范围内或使摘要失效时才从完整历史重建对应前缀，旧版本已缺失的前缀沿用明确提示。
 
-普通与角色会话可在已结束轮次的最终回复旁选择“在新对话中分支”。分支复制截至该回复的完整持久化记录，包括当前展示窗口之外的消息；若分支点位于已有上下文摘要之后且摘要未涵盖后续轮次，则保留压缩后的活跃模型上下文并同步裁剪完整历史，仅当分支点早于摘要覆盖范围时才从脱敏原文重建模型上下文，避免当前摘要夹带后续轮次。角色配置、已有回复候选及选中项一并保留；模型选择与推理设置沿用源会话。新会话使用独立消息标识，保存成功后打开，不自动发起模型请求；草稿、待发送附件、队列与运行绑定不复制。源会话生成、重写、压缩或编辑期间不可分支；缺少完整历史或稳定消息标识、摘要跨越分支点或工具交换未闭合时明确拒绝创建。
+普通与角色会话可在已结束轮次的最终回复旁选择“在新对话中分支”。分支复制截至该回复的完整持久化记录，包括当前展示窗口之外的消息；若分支点位于已有上下文摘要之后且摘要未涵盖后续轮次，则保留压缩后的活跃模型上下文并同步裁剪完整历史，仅当分支点早于摘要覆盖范围时才从持久原文重建模型上下文，避免当前摘要夹带后续轮次。角色配置、已有回复候选及选中项一并保留；模型选择与推理设置沿用源会话。新会话使用独立消息标识，保存成功后打开，不自动发起模型请求；草稿、待发送附件、队列与运行绑定不复制。源会话生成、重写、压缩或编辑期间不可分支；缺少完整历史或稳定消息标识、摘要跨越分支点或工具交换未闭合时明确拒绝创建。
 
 分支创建通过串行保存队列与 Room 事务提交，消息分页复制，长文本块使用新消息作为所有者；失败不会留下部分会话。新分支作为普通独立会话显示，名称使用“原标题 · 分支”并在重名时编号，编辑和删除均不影响源会话。浏览器、终端、设备、工作目录及共享角色记忆不做快照或回滚。
 
@@ -392,9 +393,9 @@ Skill 安装工具始终向模型提供，不再根据顶层用户输入的固�
 
 已安装 Skill 的附属文本资源通过独立的有界读取工具访问，读取时再次做相对路径、canonical root、UTF-8 与大小检查；脚本和二进制 asset 不会借此被执行或当作无限文本送入上下文。
 
-待确认结果和外部入口归档会把完整脱敏 transcript 一并写入 Room。显式迁移为旧记录补默认字段并搬迁大文本；分块读写集中在 DAO，协议投影集中在 Runtime，Provider 不负责持久化。恢复幂等性依据已应用 run 标记，不能靠比较 history 尾部文本猜测。旧结果缺少 transcript 时仍可用已有 assistant 内容合成兼容历史。
+待确认结果和外部入口归档会把完整持久 transcript 一并写入 Room。显式迁移为旧记录补默认字段并搬迁大文本；分块读写集中在 DAO，协议投影集中在 Runtime，Provider 不负责持久化。恢复幂等性依据已应用 run 标记，不能靠比较 history 尾部文本猜测。旧结果缺少 transcript 时仍可用已有 assistant 内容合成兼容历史。
 
-主界面的 `AgentAppState` 由 Activity 级 ViewModel 持有，配置变更只重建 Compose UI，不替换正在等待 Runtime 的客户端。用户消息先提交到 Room，再启动可能产生设备副作用的 run。Runtime 为 App 会话维护追加式在途 checkpoint：文本增量有界合并，结构化边界先落盘再发布；块结束通常只保存边界和字符数，仅在终态修正流式内容时保存替换正文。工具调用的原始参数增量和原始结果不进入 UI 事件日志，UI 已展示的参数摘要、脱敏终端命令与结果摘要会随工具状态保存；完整普通工具交换另存于脱敏 transcript。终态先封存 checkpoint 再提交 outbox，只有会话成功落盘并 ACK 结果后才同时删除 outbox 与 checkpoint。
+主界面的 `AgentAppState` 由 Activity 级 ViewModel 持有，配置变更只重建 Compose UI，不替换正在等待 Runtime 的客户端。用户消息先提交到 Room，再启动可能产生设备副作用的 run。Runtime 为 App 会话维护追加式在途 checkpoint：文本增量有界合并，结构化边界先落盘再发布；块结束通常只保存边界和字符数，仅在终态修正流式内容时保存替换正文。工具调用的原始参数增量和原始结果不进入 UI 事件日志，UI 已展示的参数摘要、脱敏终端命令与结果摘要会随工具状态保存；完整工具交换另存于持久 transcript。终态先封存 checkpoint 再提交 outbox，只有会话成功落盘并 ACK 结果后才同时删除 outbox 与 checkpoint。
 
 设备、文件、个人数据与一方应用的专用结果摘要按工具语义展示已验证的状态变化、已完成的动作或本次返回数量。记忆与个人数据检索以自然语言展示匹配状态或命中数量，不堆砌底层行数与字节数；闹钟和计时器的 Intent 派发仅显示请求已提交；日历更新只列改动字段类别，便签回收不表述为永久删除。文件摘要显示读写规模、替换次数或匹配数量，并保留分页与扫描范围限制；技能安装显示下一轮可用。这些专用摘要不包含文件正文、路径、日历和便签内容、网络名称或任意设置原始值，未知字段不推断为零或关闭。既有历史记录保留原摘要，不重新执行工具或补造变更详情。
 

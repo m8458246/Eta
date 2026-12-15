@@ -30,10 +30,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -90,8 +86,11 @@ import top.yukonga.miuix.kmp.glass.glassPopupAnchor
 import top.yukonga.miuix.kmp.glass.glassPress
 import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.basic.Check
-import top.yukonga.miuix.kmp.icon.glass.Ok
+import top.yukonga.miuix.kmp.icon.symbol.ExpandList
+import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.icon.symbol.Router
+import top.yukonga.miuix.kmp.symbol.SymbolWeights
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.material.GlassDefaults
 import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
 import top.yukonga.miuix.kmp.material.GlassMaterials
@@ -327,7 +326,7 @@ internal fun AgentTopBarChatHeader(
                     if (enabled) {
                         Spacer(modifier = Modifier.width(2.dp))
                         Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            painter = rememberSymbolPainter(MiuixIcons.Symbol.ExpandList),
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                             tint = chevronColor,
@@ -435,7 +434,7 @@ internal fun AgentTopBarChatHeader(
                                 if (enabled) {
                                     Spacer(modifier = Modifier.width(2.dp))
                                     Icon(
-                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        painter = rememberSymbolPainter(MiuixIcons.Symbol.ExpandList),
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp),
                                         tint = chevronColor,
@@ -557,7 +556,7 @@ private fun GlassModelPopupItem(
             }
         }
         Icon(
-            imageVector = MiuixIcons.Basic.Check,
+            painter = rememberSymbolPainter(MiuixIcons.Symbol.Ok, weight = SymbolWeights.Max),
             contentDescription = null,
             modifier = Modifier
                 .padding(start = GlassPopupDefaults.ItemIconGap)
@@ -598,7 +597,7 @@ private fun ModelSubtitleRow(
         )
         if (showChevron) {
             Icon(
-                imageVector = Icons.Rounded.KeyboardArrowDown,
+                painter = rememberSymbolPainter(MiuixIcons.Symbol.ExpandList),
                 contentDescription = null,
                 modifier = Modifier.size(13.dp),
                 tint = chevronColor,
@@ -852,7 +851,7 @@ private fun ModelPickerOptionRow(
         Color.Transparent
     }
     val contentColor = if (selected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface
-    val checkIcon = MiuixIcons.Glass.Ok
+    val checkPainter = rememberSymbolPainter(MiuixIcons.Symbol.Ok)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -897,7 +896,7 @@ private fun ModelPickerOptionRow(
         if (selected) {
             Spacer(modifier = Modifier.width(8.dp))
             Icon(
-                imageVector = checkIcon,
+                painter = checkPainter,
                 contentDescription = stringResource(R.string.ui_current_model_a0af8f),
                 modifier = Modifier.size(18.dp),
                 tint = contentColor,
@@ -926,14 +925,14 @@ internal fun ModelBrandMark(
         Box(
             modifier = Modifier
                 .size(size)
-                .background(MiuixTheme.colorScheme.primaryContainer, CircleShape),
+                .background(MiuixTheme.colorScheme.secondaryContainer, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.Rounded.Dns,
+                painter = rememberSymbolPainter(MiuixIcons.Symbol.Router),
                 contentDescription = null,
                 modifier = Modifier.size(size * 0.56f),
-                tint = MiuixTheme.colorScheme.primary,
+                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             )
         }
     }

@@ -1,11 +1,11 @@
 package io.github.mangi.eta.ui.state
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Article
-import androidx.compose.material.icons.rounded.Build
-import androidx.compose.material.icons.rounded.Extension
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.TravelExplore
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.Document
+import top.yukonga.miuix.kmp.icon.symbol.GlobalVpn
+import top.yukonga.miuix.kmp.icon.symbol.Maintenance
+import top.yukonga.miuix.kmp.icon.symbol.MoreConnections
+import top.yukonga.miuix.kmp.icon.symbol.Search
 import io.github.mangi.eta.agent.model.catalog.AgentToolCatalog
 import io.github.mangi.eta.agent.tool.AgentToolCapabilities
 import io.github.mangi.eta.agent.tool.RootRequirement
@@ -47,18 +47,18 @@ class ToolCatalogUiTest {
         val cardIds = buildToolsState(RuntimeEnvironment.getApplication()).groups
             .flatMap { it.tools }.map { it.id }
         (runtimeNames + cardIds).distinct().forEach { name ->
-            assertNotEquals(name, Icons.Rounded.Build, iconForTool(name))
+            assertNotEquals(name, MiuixIcons.Symbol.Maintenance, iconForTool(name))
         }
     }
 
     @Test
     fun hostedSearchNamesAndDynamicMcpNamesUseTheirToolIcons() {
-        assertEquals(Icons.Rounded.TravelExplore, iconForTool("网页搜索"))
+        assertEquals(MiuixIcons.Symbol.Search, iconForTool("网页搜索"))
         assertEquals(iconForTool("网页搜索"), iconForTool("web_search"))
-        assertEquals(Icons.Rounded.Language, iconForTool("browser_use"))
-        assertEquals(Icons.AutoMirrored.Rounded.Article, iconForTool("fetch_url"))
-        assertEquals(Icons.Rounded.Extension, iconForTool("mcp_server_search_012345"))
-        assertEquals(Icons.Rounded.Build, iconForTool("unknown_tool"))
+        assertEquals(MiuixIcons.Symbol.GlobalVpn, iconForTool("browser_use"))
+        assertEquals(MiuixIcons.Symbol.Document, iconForTool("fetch_url"))
+        assertEquals(MiuixIcons.Symbol.MoreConnections, iconForTool("mcp_server_search_012345"))
+        assertEquals(MiuixIcons.Symbol.Maintenance, iconForTool("unknown_tool"))
     }
 
     @Test
@@ -82,11 +82,19 @@ class ToolCatalogUiTest {
     @Test
     fun personalQueriesAndNativeOperationsHaveSeparateGroups() {
         val group = buildToolsState(RuntimeEnvironment.getApplication()).groups.first { it.id == "personal_data" }
-        assertTrue(group.tools.any { it.id == "search_bills" })
+        assertEquals(
+            listOf("personal_search", "personal_activity", "read_credentials", "read_personal_item", "summarize_bills"),
+            group.tools.map { it.id },
+        )
         assertTrue(group.tools.none { it.id == "personal_context" || it.id == "create_note" })
         val operations = buildToolsState(RuntimeEnvironment.getApplication()).groups.first { it.id == "device_direct" }
-        assertTrue(operations.tools.any { it.id == "set_flashlight" })
-        assertTrue(operations.tools.any { it.id == "create_calendar_event" })
+        assertEquals(
+            listOf("device_info", "device_control", "calendar", "alarm", "note"),
+            operations.tools.map { it.id },
+        )
+        assertEquals(RootRequirement.REQUIRED, toolCardRequirement("read_credentials").rootRequirement)
+        assertEquals(RootRequirement.REQUIRED, toolCardRequirement("note").rootRequirement)
+        assertTrue(toolCardRequirement("note").colorOs)
         assertEquals(RootRequirement.REQUIRED, toolCardRequirement("search_bills").rootRequirement)
         assertTrue(toolCardRequirement("search_bills").colorOs)
     }
@@ -130,13 +138,15 @@ class ToolCatalogUiTest {
         val names = (0 until tools.length()).map {
             tools.getJSONObject(it).getJSONObject("function").getString("name")
         }.toSet()
+        assertFalse("read_credentials" in names)
         assertFalse("read_sms_code" in names)
         assertFalse("tap" in names)
         assertFalse("tap_area" in names)
-        assertTrue("list_alarms" in names)
+        assertTrue("alarm" in names)
         assertTrue("tap_element" in names)
 
-        Prefs.setToolsEnabled(listOf("read_sms_code", "tap_area"), true)
+        Prefs.setToolsEnabled(listOf("read_credentials", "tap_area"), true)
+        assertTrue(Prefs.isToolEnabled("read_credentials"))
         assertTrue(Prefs.isToolEnabled("read_sms_code"))
         assertTrue(Prefs.isToolEnabled("tap"))
     }

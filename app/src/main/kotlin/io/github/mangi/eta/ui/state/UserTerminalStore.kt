@@ -37,6 +37,7 @@ internal data class TerminalBlockUi(
     val exitCode: Int? = null,
     val running: Boolean = false,
     val truncated: Boolean = false,
+    val revision: Long = 0L,
 )
 
 @Immutable
@@ -58,6 +59,8 @@ internal data class TerminalSessionUi(
     val cwd: String,
     val running: Boolean = false,
     val alive: Boolean = true,
+    /** 从项目进入终端时创建的会话所属项目；再次从该项目进入时优先复用。 */
+    val projectId: String? = null,
 )
 
 @Immutable
@@ -84,7 +87,7 @@ internal class UserTerminalStore(
     context: Context,
     private val scope: CoroutineScope,
 ) {
-    private companion object {
+    internal companion object {
         const val MAX_BLOCKS = 200
         const val MAX_BLOCK_OUTPUT_CHARS = 64_000
         const val FLUSH_INTERVAL_MS = 120L
@@ -132,6 +135,7 @@ internal class UserTerminalStore(
     val uiState: StateFlow<UserTerminalUiState> = _uiState.asStateFlow()
 
     private var blockId = 0L
+    private var projectTarget: TerminalProjectTarget? = null
 
     /** 每个会话独立的块列表与流式输出缓冲；只有当前会话投影进 uiState.blocks。 */
     private val sessionBlocks = mutableMapOf<String, List<TerminalBlockUi>>()
@@ -172,6 +176,24 @@ internal class UserTerminalStore(
             result.ok && result.text.isBlank() -> appContext.getString(R.string.terminal_daemon_logs_empty)
             result.ok -> ansiPlainText(result.text.trimEnd())
             else -> result.message.ifBlank { appContext.getString(R.string.terminal_daemon_logs_empty) }
+        }
+    }
+
+    /**
+     * 进入终端时指定项目上下文：已有该项目的存活会话则切过去，否则回到空态，
+     * 下一条命令在项目目录新建会话。传 null 只清除项目上下文，不打断当前会话。
+     */
+    fun focusProject(target: TerminalProjectTarget?) {
+        projectTarget = target
+        if (target == null) return
+        val state = _uiState.value
+        val owned = state.sessions.filter { it.alive && it.projectId == target.projectId }
+        val reusable = owned.lastOrNull { it.environment == state.environment } ?: owned.lastOrNull()
+        when {
+            reusable != null -> if (reusable.id != state.activeSessionId) switchSession(reusable.id)
+            state.activeSessionId != null -> _uiState.update {
+                it.copy(activeSessionId = null, blocks = emptyList(), cwd = "", running = false)
+            }
         }
     }
 
@@ -288,7 +310,7 @@ internal class UserTerminalStore(
         updateSessionBlocks(sessionId) { blocks ->
             blocks.map { block ->
                 if (block.running) {
-                    block.copy(output = block.output + "\u001B[2m" + text + "\u001B[0m\n")
+                    appendTerminalBlockOutput(block, "\u001B[2m" + text + "\u001B[0m\n")
                 } else {
                     block
                 }
@@ -307,7 +329,10 @@ internal class UserTerminalStore(
     fun switchEnvironment(environment: TerminalEnvironment) {
         val state = _uiState.value
         if (state.environment == environment && state.activeSessionId != null) return
-        val reusable = state.sessions.lastOrNull { it.environment == environment && it.alive }
+        val target = projectTarget
+        val reusable = state.sessions.lastOrNull {
+            it.environment == environment && it.alive && (target == null || it.projectId == target.projectId)
+        }
         if (reusable != null) {
             switchSession(reusable.id)
         } else {
@@ -389,7 +414,10 @@ internal class UserTerminalStore(
                 }
             }
         }
-        val reusable = state.sessions.lastOrNull { it.environment == environment && it.alive }
+        val target = projectTarget
+        val reusable = state.sessions.lastOrNull {
+            it.environment == environment && it.alive && (target == null || it.projectId == target.projectId)
+        }
         if (reusable != null) {
             switchSession(reusable.id)
             return reusable.id
@@ -400,7 +428,13 @@ internal class UserTerminalStore(
     /** 新建会话并设为当前；失败时在当前块列表追加原因。返回新 sessionId。 */
     private suspend fun openSessionInternal(environment: TerminalEnvironment): String? {
         _uiState.update { it.copy(failMessage = null) }
-        val opened = withContext(Dispatchers.IO) { openLeasedSession(environment) }
+        val target = projectTarget
+        val opened = withContext(Dispatchers.IO) {
+            val projectCwd = target?.cwdFor(environment)
+            val inProject = projectCwd?.let { openLeasedSession(environment, it) }
+            // 项目目录尚未创建或当前身份无权进入时，退回环境默认目录，不让终端无法打开。
+            inProject?.takeIf { it is UserTerminalController.OpenResult.Ready } ?: openLeasedSession(environment)
+        }
         return when (opened) {
             is UserTerminalController.OpenResult.Failed -> {
                 val activeId = _uiState.value.activeSessionId
@@ -413,6 +447,7 @@ internal class UserTerminalStore(
                     id = opened.sessionId,
                     environment = opened.environment,
                     cwd = opened.cwd,
+                    projectId = target?.projectId,
                 )
                 sessionBlocks[opened.sessionId] = emptyList()
                 _uiState.update { state ->
@@ -439,10 +474,12 @@ internal class UserTerminalStore(
         _uiState.update { state ->
             val sessions = state.sessions.map { session ->
                 if (session.id == oldId) {
-                    TerminalSessionUi(
+                    session.copy(
                         id = opened.sessionId,
                         environment = opened.environment,
                         cwd = opened.cwd,
+                        running = false,
+                        alive = true,
                     )
                 } else {
                     session
@@ -484,15 +521,7 @@ internal class UserTerminalStore(
                 if (block.id != blockId) {
                     block
                 } else {
-                    val combined = block.output + chunk
-                    if (combined.length > MAX_BLOCK_OUTPUT_CHARS) {
-                        block.copy(
-                            output = combined.take(MAX_BLOCK_OUTPUT_CHARS),
-                            truncated = true,
-                        )
-                    } else {
-                        block.copy(output = combined)
-                    }
+                    appendTerminalBlockOutput(block, chunk)
                 }
             }
         }
@@ -592,3 +621,61 @@ internal val TerminalEnvironment.displayName: String
         TerminalEnvironment.ALPINE -> "Alpine"
         TerminalEnvironment.DEBIAN -> "Debian"
     }
+
+/**
+ * 向块输出追加分片并推进版本号：超过字符上限时丢弃较早的头部、保留尾部最新输出，
+ * 避免长日志在 64,000 字符后停滞。切分优先落在换行边界，否则避开代理对和 ANSI CSI 序列中间。
+ */
+internal fun appendTerminalBlockOutput(
+    block: TerminalBlockUi,
+    chunk: String,
+    maxChars: Int = UserTerminalStore.MAX_BLOCK_OUTPUT_CHARS,
+): TerminalBlockUi {
+    if (chunk.isEmpty()) return block
+    require(maxChars > 0) { "maxChars 必须为正" }
+    val combined = block.output + chunk
+    if (combined.length <= maxChars) {
+        return block.copy(
+            output = combined,
+            revision = block.revision + 1,
+        )
+    }
+    var start = combined.length - maxChars
+    if (start > 0 && combined[start - 1] != '\n') {
+        val nextNewline = combined.indexOf('\n', start)
+        val maxLineAlignSkip = minOf(maxChars / 2, 1024)
+        if (nextNewline in start until (combined.length - 1) && (nextNewline - start) <= maxLineAlignSkip) {
+            start = nextNewline + 1
+        }
+    }
+    start = advancePastSplitAnsiCsi(combined, start)
+    if (start < combined.length - 1 && combined[start].isLowSurrogate()) {
+        start++
+    }
+    return block.copy(
+        output = combined.substring(start),
+        truncated = true,
+        revision = block.revision + 1,
+    )
+}
+
+/** 截断点恰好落在 ESC [ ... <final> 中间时，前进到该控制序列之后，避免残留可见的 `[31m` 片段。 */
+private fun advancePastSplitAnsiCsi(text: String, start: Int): Int {
+    if (start <= 0 || start >= text.length) return start
+    val scanLimit = (start - 32).coerceAtLeast(0)
+    for (index in (start - 1) downTo scanLimit) {
+        val ch = text[index]
+        if (ch == '\u001B' && index + 1 < text.length && text[index + 1] == '[') {
+            var end = index + 2
+            while (end < text.length && text[end] !in '@'..'~') end++
+            return if (end < text.length && end >= start) end + 1 else start
+        }
+        if (ch == '[' && index > 0 && text[index - 1] == '\u001B') {
+            var end = index + 1
+            while (end < text.length && text[end] !in '@'..'~') end++
+            return if (end < text.length && end >= start) end + 1 else start
+        }
+        if (ch !in '0'..'?' && ch !in ' '..'/') return start
+    }
+    return start
+}

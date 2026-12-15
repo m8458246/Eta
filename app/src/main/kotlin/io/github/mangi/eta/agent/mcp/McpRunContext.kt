@@ -1,7 +1,10 @@
 package io.github.mangi.eta.agent.mcp
 
 import android.util.Base64
+import io.github.mangi.eta.agent.model.catalog.AgentToolSchema
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
+import io.github.mangi.eta.core.AndroidAgentLogger
+import io.github.mangi.eta.data.model.McpAuthorizationType
 import io.github.mangi.eta.data.model.McpProtocolMode
 import io.github.mangi.eta.data.model.McpServerSetting
 import io.github.mangi.eta.data.model.McpToolDefinition
@@ -17,15 +20,35 @@ internal class McpRunTool(
     val bearerToken: String?,
 )
 
-/** 一次 run 使用冻结的 MCP 工具目录，设置变更从下一次 run 生效。 */
+/**
+ * 一次 run 使用冻结的 MCP 工具目录，设置变更从下一次 run 生效。
+ *
+ * 启用工具数在 [DIRECT_TOOL_LIMIT] 以内时直接展开到模型工具数组；
+ * 超出时自动切入 [McpCatalogTools] 目录模式，兼顾 Provider 工具上限与全量可达性。
+ */
 internal class McpRunSnapshot(
     val tools: List<McpRunTool>,
+    val truncated: Boolean = false,
 ) {
     private val byModelName = tools.associateBy(McpRunTool::modelName)
 
+    val usesCatalogMode: Boolean get() = tools.size > DIRECT_TOOL_LIMIT
+
     fun resolve(modelName: String): McpRunTool? = byModelName[modelName]
 
+    fun serverSummaries(): List<Pair<String, Int>> {
+        val counts = LinkedHashMap<String, Int>()
+        tools.forEach { tool ->
+            counts[tool.server.name] = (counts[tool.server.name] ?: 0) + 1
+        }
+        return counts.entries.map { it.key to it.value }
+    }
+
     fun appendModelTools(destination: JSONArray) {
+        if (usesCatalogMode) {
+            McpCatalogTools.appendSchemas(this, destination)
+            return
+        }
         tools.forEach { tool ->
             val description = buildString {
                 append("MCP 服务器「").append(tool.server.name).append("」提供的工具")
@@ -34,15 +57,11 @@ internal class McpRunSnapshot(
                 }
             }
             destination.put(
-                JSONObject()
-                    .put("type", "function")
-                    .put(
-                        "function",
-                        JSONObject()
-                            .put("name", tool.modelName)
-                            .put("description", description)
-                            .put("parameters", JSONObject(tool.definition.inputSchemaJson)),
-                    ),
+                AgentToolSchema.function(
+                    name = tool.modelName,
+                    description = description,
+                    parameters = parseSchemaObject(tool.definition.inputSchemaJson),
+                ),
             )
         }
     }
@@ -50,24 +69,58 @@ internal class McpRunSnapshot(
     companion object {
         val EMPTY = McpRunSnapshot(emptyList())
 
+        const val DIRECT_TOOL_LIMIT = 64
+
         suspend fun load(): McpRunSnapshot {
-            val projected = mutableListOf<McpRunTool>()
+            val loaded = mutableListOf<Pair<McpServerSetting, String?>>()
             val now = System.currentTimeMillis()
             McpServerRepository.enabledServers().forEach { configured ->
-                val bearerToken = McpServerRepository.bearerToken(configured.id)
+                val bearerToken = runCatching {
+                    McpOAuthManager.resolveAccessToken(configured)
+                }.getOrElse { failure ->
+                    if (failure is McpOAuthException) {
+                        AndroidAgentLogger.warn(
+                            "MCP OAuth token unavailable for run: serverId=${configured.id} code=${failure.code}",
+                        )
+                    }
+                    null
+                }
                 val needsRefresh = configured.lastProtocolVersion == null ||
                     configured.lastProtocolVersion == McpProtocolMode.LATEST &&
                     (configured.toolsExpireAt == null || configured.toolsExpireAt <= now)
-                val server = if (needsRefresh) {
+                val canAttemptRefresh = configured.authorizationType != McpAuthorizationType.OAUTH ||
+                    !bearerToken.isNullOrBlank()
+                val server = if (needsRefresh && canAttemptRefresh) {
                     runCatching {
-                        McpServerManager.discover(configured, bearerToken).also {
+                        McpServerManager.discover(
+                            server = configured,
+                            bearerToken = bearerToken,
+                            onUnauthorizedRefresh = { rejected ->
+                                McpOAuthManager.refreshOnUnauthorized(configured, rejected)
+                            },
+                        ).also {
                             McpServerRepository.update(it)
                         }
                     }.getOrNull()
-                        ?: return@forEach
+                        ?: if (configured.tools.isNotEmpty()) configured else return@forEach
                 } else {
                     configured
                 }
+                loaded += server to bearerToken
+            }
+            val snapshot = fromServers(loaded)
+            if (snapshot.usesCatalogMode) {
+                AndroidAgentLogger.info(
+                    "MCP run tools catalog mode: enabled=${snapshot.tools.size} " +
+                        "servers=${snapshot.serverSummaries().size} direct_limit=$DIRECT_TOOL_LIMIT",
+                )
+            }
+            return snapshot
+        }
+
+        internal fun fromServers(entries: List<Pair<McpServerSetting, String?>>): McpRunSnapshot {
+            val projected = mutableListOf<McpRunTool>()
+            entries.forEach { (server, bearerToken) ->
                 server.activeTools.forEach { tool ->
                     projected += McpRunTool(
                         modelName = modelToolName(server.id, tool.name),
@@ -79,6 +132,9 @@ internal class McpRunSnapshot(
             }
             return McpRunSnapshot(projected)
         }
+
+        internal fun parseSchemaObject(rawSchema: String): JSONObject =
+            runCatching { JSONObject(rawSchema) }.getOrElse { JSONObject().put("type", "object") }
 
         private fun modelToolName(serverId: String, toolName: String): String {
             val serverPart = serverId.filter(Char::isLetterOrDigit).take(8).ifBlank { "server" }
@@ -104,27 +160,24 @@ internal class McpToolExecutor(
     private var closed = false
 
     override fun execute(toolCall: AgentModelClient.ToolCall): AgentModelClient.ToolResult {
+        if (snapshot.usesCatalogMode) {
+            when (toolCall.name) {
+                McpCatalogTools.SEARCH_TOOL -> return executeCatalogSearch(toolCall.argumentsJson)
+                McpCatalogTools.CALL_TOOL -> return executeCatalogCall(toolCall.argumentsJson)
+            }
+        }
         val tool = snapshot.resolve(toolCall.name) ?: return failure(
             code = "UNKNOWN_MCP_TOOL",
             message = "MCP 工具未在本次运行中启用",
         )
         val arguments = runCatching { JSONObject(toolCall.argumentsJson.ifBlank { "{}" }) }
             .getOrElse { return failure("INVALID_ARGUMENT", "MCP 工具参数不是 JSON object") }
-        return runCatching {
-            val client = synchronized(lifecycleLock) {
-                if (closed) return failure("MCP_EXECUTOR_CLOSED", "MCP 工具执行器已关闭")
-                clients[tool.server.id] ?: McpHttpClient(
-                    server = tool.server,
-                    bearerToken = tool.bearerToken,
-                ).also { clients[tool.server.id] = it }
-            }
-            adaptResult(tool, client.callTool(tool.definition, arguments))
-        }.getOrElse {
-            failure("MCP_CALL_FAILED", "MCP 工具调用失败")
-        }
+        return invokeTool(tool, arguments)
     }
 
-    fun contains(toolName: String): Boolean = snapshot.resolve(toolName) != null
+    fun contains(toolName: String): Boolean =
+        snapshot.resolve(toolName) != null ||
+            (snapshot.usesCatalogMode && McpCatalogTools.isMetaTool(toolName))
 
     override fun close() {
         val closing = synchronized(lifecycleLock) {
@@ -133,6 +186,86 @@ internal class McpToolExecutor(
             clients.values.toList().also { clients.clear() }
         }
         closing.forEach { runCatching { it.close() } }
+    }
+
+    private fun executeCatalogSearch(argumentsJson: String): AgentModelClient.ToolResult {
+        if (synchronized(lifecycleLock) { closed }) {
+            return failure("MCP_EXECUTOR_CLOSED", "MCP 工具执行器已关闭")
+        }
+        val args = runCatching { JSONObject(argumentsJson.ifBlank { "{}" }) }
+            .getOrElse { return failure("INVALID_ARGUMENT", "搜索参数不是 JSON object") }
+        return AgentModelClient.ToolResult(content = McpCatalogTools.search(snapshot, args).toString())
+    }
+
+    private fun executeCatalogCall(argumentsJson: String): AgentModelClient.ToolResult {
+        val args = runCatching { JSONObject(argumentsJson.ifBlank { "{}" }) }
+            .getOrElse { return failure("INVALID_ARGUMENT", "调用参数不是 JSON object") }
+        val targetName = args.optString("tool").trim()
+        if (targetName.isEmpty()) {
+            return failure("INVALID_ARGUMENT", "缺少必填参数 tool，请先通过 ${McpCatalogTools.SEARCH_TOOL} 查询")
+        }
+        val serverFilter = args.optString("server").trim().takeIf(String::isNotEmpty)
+        val toolArguments = when (val raw = args.opt("arguments")) {
+            null, JSONObject.NULL -> JSONObject()
+            is JSONObject -> raw
+            else -> return failure("INVALID_ARGUMENT", "参数 arguments 必须是 JSON object")
+        }
+        return when (val resolution = McpCatalogTools.resolveTarget(snapshot, targetName, serverFilter)) {
+            is McpCatalogTools.Resolution.Matched -> invokeTool(resolution.tool, toolArguments)
+            is McpCatalogTools.Resolution.Ambiguous -> AgentModelClient.ToolResult(
+                content = McpCatalogTools.ambiguousPayload(resolution.candidates).toString(),
+            )
+            McpCatalogTools.Resolution.NotFound -> failure(
+                code = "UNKNOWN_MCP_TOOL",
+                message = "未找到已启用的 MCP 工具，请先调用 ${McpCatalogTools.SEARCH_TOOL} 确认名称",
+            )
+        }
+    }
+
+    private fun invokeTool(tool: McpRunTool, arguments: JSONObject): AgentModelClient.ToolResult {
+        if (tool.server.authorizationType == McpAuthorizationType.OAUTH && tool.bearerToken.isNullOrBlank()) {
+            return failure(
+                code = "MCP_OAUTH_REAUTH_REQUIRED",
+                message = "MCP 服务器「${tool.server.name}」的 OAuth 授权已失效或未完成，请前往「设置 → MCP 服务器」重新授权",
+            )
+        }
+        return runCatching {
+            val client = synchronized(lifecycleLock) {
+                if (closed) return failure("MCP_EXECUTOR_CLOSED", "MCP 工具执行器已关闭")
+                clients[tool.server.id] ?: McpHttpClient(
+                    server = tool.server,
+                    bearerToken = tool.bearerToken,
+                    onUnauthorizedRefresh = if (tool.server.authorizationType == McpAuthorizationType.OAUTH) {
+                        { rejected -> McpOAuthManager.refreshOnUnauthorized(tool.server, rejected) }
+                    } else {
+                        null
+                    },
+                ).also { clients[tool.server.id] = it }
+            }
+            adaptResult(tool, client.callTool(tool.definition, arguments))
+        }.getOrElse { failure ->
+            when {
+                failure is McpOAuthException && failure.requiresReauthorization -> failure(
+                    code = "MCP_OAUTH_REAUTH_REQUIRED",
+                    message = "MCP 服务器「${tool.server.name}」的 OAuth 授权已过期，请前往「设置 → MCP 服务器」重新授权",
+                )
+                failure is McpHttpStatusException && isOAuthAuthFailure(tool.server, failure) -> failure(
+                    code = "MCP_OAUTH_REAUTH_REQUIRED",
+                    message = "MCP 服务器「${tool.server.name}」需要重新完成 OAuth 授权，请前往「设置 → MCP 服务器」重新授权",
+                )
+                else -> failure("MCP_CALL_FAILED", "MCP 工具调用失败")
+            }
+        }
+    }
+
+    private fun isOAuthAuthFailure(server: McpServerSetting, failure: McpHttpStatusException): Boolean {
+        if (server.authorizationType != McpAuthorizationType.OAUTH) return false
+        if (failure.code == 401) return true
+        if (failure.code == 403) {
+            val challenge = failure.wwwAuthenticate?.let { McpOAuthClient.parseBearerChallenge(it.lines()) }
+            return challenge?.error == "insufficient_scope"
+        }
+        return false
     }
 
     private fun adaptResult(tool: McpRunTool, result: JSONObject): AgentModelClient.ToolResult {
@@ -245,9 +378,6 @@ internal class McpToolExecutor(
         return AgentModelClient.ToolResult(
             content = payload.toString(),
             images = images,
-            // MCP 结果必须完整进入持久会话：workspaceId、editSessionId、locator 等句柄
-            // 都要跨轮原样回传，脱敏会让多步工作流直接断链。
-            sensitive = false,
         )
     }
 
@@ -258,25 +388,24 @@ internal class McpToolExecutor(
                 .put("code", code)
                 .put("message", message)
                 .toString(),
-            sensitive = false,
         )
-
-    private fun String.takeUtf8Bytes(maxBytes: Int): String {
-        if (toByteArray().size <= maxBytes) return this
-        var low = 0
-        var high = length
-        while (low < high) {
-            val middle = (low + high + 1) / 2
-            if (substring(0, middle).toByteArray().size <= maxBytes) low = middle else high = middle - 1
-        }
-        return substring(0, low)
-    }
 
     private companion object {
         const val MAX_TEXT_BYTES = 64 * 1024
         const val MAX_STRUCTURED_BYTES = 64 * 1024
         const val MAX_IMAGE_BYTES = 2 * 1024 * 1024
     }
+}
+
+internal fun String.takeUtf8Bytes(maxBytes: Int): String {
+    if (toByteArray().size <= maxBytes) return this
+    var low = 0
+    var high = length
+    while (low < high) {
+        val middle = (low + high + 1) / 2
+        if (substring(0, middle).toByteArray().size <= maxBytes) low = middle else high = middle - 1
+    }
+    return substring(0, low)
 }
 
 internal class RoutingToolExecutor(

@@ -73,6 +73,7 @@
 
         <activity
             android:name=".ui.MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="true"
             android:label="@string/app_name"
             android:launchMode="singleTask"
@@ -96,6 +97,7 @@
 
         <activity
             android:name=".ui.screens.browser.AgentBrowserActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="false"
             android:theme="@style/Theme.Eta"
             android:windowSoftInputMode="adjustResize" />
@@ -171,6 +173,15 @@
         </service>
 
         <service
+            android:name=".agent.mcp.server.McpServerForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled local HTTP MCP server for authenticated developer tools access" />
+        </service>
+
+        <service
             android:name=".agent.accessibility.AgentAccessibilityService"
             android:exported="true"
             android:label="@string/agent_accessibility_label"
@@ -208,6 +219,10 @@
             android:name=".agent.virtualdisplay.CanvasControlReceiver"
             android:exported="true"
             android:permission="io.github.mangi.eta.permission.CONTROL_CANVAS" />
+
+        <receiver
+            android:name=".agent.mcp.server.McpServerActionReceiver"
+            android:exported="false" />
 
         <receiver
             android:name=".agent.scheduler.ScheduledTaskSystemReceiver"

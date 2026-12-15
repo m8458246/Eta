@@ -20,8 +20,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,8 +51,10 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.ChevronForward
-import top.yukonga.miuix.kmp.icon.glass.Ok
+import top.yukonga.miuix.kmp.icon.symbol.ChevronForward
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -78,7 +78,7 @@ internal fun CharacterEditorScreen(
         modifier = Modifier.imePadding(),
         actions = {
             TopBarActionButton(
-                icon = MiuixIcons.Glass.Ok,
+                icon = MiuixIcons.Symbol.Ok,
                 contentDescription = saveActionDesc,
                 enabled = canSave,
                 onClick = { store.saveEditor(onSaved) },
@@ -122,7 +122,7 @@ internal fun CharacterEditorScreen(
                         minHeight = 36.dp,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Close,
+                            painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1),
                             contentDescription = stringResource(R.string.character_greeting_remove),
                             tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
@@ -282,7 +282,7 @@ internal fun ExpandableSectionCard(
             }
             Spacer(Modifier.width(8.dp))
             Image(
-                imageVector = MiuixIcons.Glass.ChevronForward,
+                painter = rememberSymbolPainter(MiuixIcons.Symbol.ChevronForward),
                 contentDescription = null,
                 modifier = Modifier
                     .size(15.dp)

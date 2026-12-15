@@ -3,6 +3,7 @@ package io.github.mangi.eta.ui
 import android.app.UiModeManager
 import android.content.Intent
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -17,28 +18,32 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import io.github.mangi.eta.agent.mcp.server.EtaMcpServerHost
 import io.github.mangi.eta.agent.runtime.AgentRuntimeService
 import io.github.mangi.eta.agent.voice.EtaAssistantOverlayService
 import io.github.mangi.eta.core.AndroidAgentLogger
-import io.github.mangi.eta.data.model.AppearanceThemeMode
 import io.github.mangi.eta.data.repository.AppearanceSettingsRepository
 import io.github.mangi.eta.ui.app.AgentAppRoot
 import io.github.mangi.eta.ui.app.AgentAppTheme
 import io.github.mangi.eta.ui.app.PredictiveBackController
 import io.github.mangi.eta.ui.app.installStartupSplash
+import io.github.mangi.eta.ui.screens.mcp.McpHostTouchGuard
 import java.util.Collections
 import java.util.IdentityHashMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var launchRequests by mutableStateOf(MainActivityLaunchRequests())
     private var appliedPredictiveBackEnabled = true
+    private var latestResolvedDarkMode: Boolean? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AndroidAgentLogger.info("Agent UI created: task=$taskId restored=${savedInstanceState != null}")
         var contentReady = false
         installStartupSplash { contentReady }
+        clearLegacyApplicationNightModeOverride()
         enableEdgeToEdge()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -54,10 +59,6 @@ class MainActivity : ComponentActivity() {
             setContent {
                 val appearance by AppearanceSettingsRepository.settingsFlow()
                     .collectAsStateWithLifecycle(initialValue = initialAppearance)
-
-                LaunchedEffect(appearance.themeMode) {
-                    updateApplicationNightMode(appearance.themeMode)
-                }
 
                 LaunchedEffect(appearance.predictiveBackEnabled) {
                     val enabled = appearance.predictiveBackEnabled
@@ -98,12 +99,17 @@ class MainActivity : ComponentActivity() {
                         },
                         openSpeechSettings = launchRequests.speechSettings,
                         openTerminal = launchRequests.terminal,
+                        openMcpServerHost = launchRequests.mcpServerHost,
                         onTerminalOpened = {
                             launchRequests = launchRequests.copy(terminal = false)
                             intent?.action = null
                         },
                         onSpeechSettingsOpened = {
                             launchRequests = launchRequests.copy(speechSettings = false)
+                            intent?.action = null
+                        },
+                        onMcpServerHostOpened = {
+                            launchRequests = launchRequests.copy(mcpServerHost = false)
                             intent?.action = null
                         },
                         onAssistantConversationOpened = { opened ->
@@ -125,6 +131,10 @@ class MainActivity : ComponentActivity() {
         startedInstances.add(this)
         isInForeground = true
         AgentRuntimeService.onEtaUiVisibilityChanged()
+        // 已启用的 Eta MCP 服务在进程重建后于前台恢复；前台服务不能从后台启动
+        lifecycleScope.launch(Dispatchers.IO) {
+            EtaMcpServerHost.applySettings(applicationContext)
+        }
     }
 
     override fun onStop() {
@@ -134,6 +144,9 @@ class MainActivity : ComponentActivity() {
         AgentRuntimeService.onEtaUiVisibilityChanged()
         super.onStop()
     }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean =
+        McpHostTouchGuard.blocks(ev) || super.dispatchTouchEvent(ev)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -152,22 +165,31 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun onResume() {
+        super.onResume()
+        latestResolvedDarkMode?.let(::updateSystemBars)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            latestResolvedDarkMode?.let(::updateSystemBars)
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         launchRequests.saveTo(outState)
         super.onSaveInstanceState(outState)
     }
 
-    private fun updateApplicationNightMode(themeMode: AppearanceThemeMode) {
-        val mode = when (themeMode) {
-            AppearanceThemeMode.LIGHT -> UiModeManager.MODE_NIGHT_NO
-            AppearanceThemeMode.DARK -> UiModeManager.MODE_NIGHT_YES
-            // 应用级 AUTO 清除夜间模式覆盖，恢复跟随系统。
-            AppearanceThemeMode.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
-        }
-        getSystemService(UiModeManager::class.java).setApplicationNightMode(mode)
+    // 清除旧版本持久化的应用级夜间模式覆盖，避免系统改写 Configuration.uiMode 触发窗口闪烁或污染跟随系统判定。
+    private fun clearLegacyApplicationNightModeOverride() {
+        getSystemService(UiModeManager::class.java)
+            ?.setApplicationNightMode(UiModeManager.MODE_NIGHT_AUTO)
     }
 
     private fun updateSystemBars(isDark: Boolean) {
+        latestResolvedDarkMode = isDark
         val style = if (isDark) {
             SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         } else {
@@ -177,6 +199,7 @@ class MainActivity : ComponentActivity() {
             )
         }
         enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+        window.isNavigationBarContrastEnforced = false
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = !isDark
             isAppearanceLightNavigationBars = !isDark
@@ -204,6 +227,7 @@ class MainActivity : ComponentActivity() {
             private set
 
         const val ACTION_OPEN_TERMINAL = "io.github.mangi.eta.action.OPEN_TERMINAL"
+        const val ACTION_OPEN_MCP_SERVER_HOST = "io.github.mangi.eta.action.OPEN_MCP_SERVER_HOST"
         /** 运行浮层的结果卡片回到本体：App 发起的 run 带会话 ID，直接打开该会话。 */
         const val ACTION_OPEN_CONVERSATION_ID = "io.github.mangi.eta.action.OPEN_CONVERSATION_ID"
         const val EXTRA_CONVERSATION_ID = "io.github.mangi.eta.extra.CONVERSATION_ID"

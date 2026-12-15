@@ -124,11 +124,17 @@ sealed interface AppRoute : NavKey {
     data class McpServerDetail(val serverId: String) : AppRoute
 
     @Serializable
+    data object McpServerHost : AppRoute
+
+    @Serializable
+    data object McpServerCalls : AppRoute
+
+    @Serializable
     data class ModelProviderDetail(val providerId: String) : AppRoute
 
     @Serializable
-    data class ModelProviderNew(val providerType: NewProviderType) : AppRoute
+    data class ModelProviderNew(val providerType: NewProviderType = NewProviderType.Custom) : AppRoute
 }
 
 @Serializable
-enum class NewProviderType { OpenAiCompatible, Anthropic, Gemini }
+enum class NewProviderType { Custom, OpenAiCompatible, Anthropic, Gemini }

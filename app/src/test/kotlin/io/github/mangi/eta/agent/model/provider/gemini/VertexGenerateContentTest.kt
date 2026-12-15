@@ -1,6 +1,20 @@
 package io.github.mangi.eta.agent.model.provider.gemini
 
 import com.sun.net.httpserver.HttpServer
+import io.github.mangi.eta.agent.model.AgentConversationCodec
+import io.github.mangi.eta.agent.model.AgentMessage
+import io.github.mangi.eta.agent.model.AgentToolDefinition
+import io.github.mangi.eta.agent.model.AgentUserTurnOrigin
+import io.github.mangi.eta.agent.model.SignedToolContext
+import io.github.mangi.eta.agent.model.provider.AgentModelClient
+import io.github.mangi.eta.agent.model.provider.AgentModelFailure
+import io.github.mangi.eta.agent.model.provider.AgentProviderClient
+import io.github.mangi.eta.agent.model.provider.AssistantBlockKind
+import io.github.mangi.eta.agent.model.provider.ProviderEvent
+import io.github.mangi.eta.agent.model.provider.ProviderRequest
+import io.github.mangi.eta.agent.model.provider.ProviderRequestPurpose
+import io.github.mangi.eta.agent.model.provider.ProviderResponse
+import io.github.mangi.eta.agent.model.provider.ProviderUrls
 import io.github.mangi.eta.agent.runtime.AgentRunController
 import io.github.mangi.eta.agent.runtime.AgentTokenUsage
 import io.github.mangi.eta.data.model.CustomBody
@@ -26,17 +40,6 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import io.github.mangi.eta.agent.model.AgentConversationCodec
-import io.github.mangi.eta.agent.model.SignedToolContext
-import io.github.mangi.eta.agent.model.provider.AgentModelClient
-import io.github.mangi.eta.agent.model.provider.AgentModelFailure
-import io.github.mangi.eta.agent.model.provider.AgentProviderClient
-import io.github.mangi.eta.agent.model.provider.AssistantBlockKind
-import io.github.mangi.eta.agent.model.provider.ProviderEvent
-import io.github.mangi.eta.agent.model.provider.ProviderRequest
-import io.github.mangi.eta.agent.model.provider.ProviderRequestPurpose
-import io.github.mangi.eta.agent.model.provider.ProviderResponse
-import io.github.mangi.eta.agent.model.provider.ProviderUrls
 
 class VertexGenerateContentTest {
     @Test
@@ -48,12 +51,24 @@ class VertexGenerateContentTest {
             "eu" to "aiplatform.eu.rep.googleapis.com",
         )) {
             val base = "https://$hostname/v1beta1/projects/my-proj/locations/$location/publishers/google/models/gemini-4-argon"
-            assertEquals("$base:streamGenerateContent?alt=sse", ProviderUrls.vertexStreamGenerateContentUrl(
-                GeminiProviderSetting.DEFAULT_VERTEX_BASE_URL, "models/gemini-4-argon", "my-proj", location,
-            ))
-            assertEquals("$base:countTokens", ProviderUrls.vertexCountTokensUrl(
-                GeminiProviderSetting.DEFAULT_VERTEX_BASE_URL, "gemini-4-argon", "my-proj", location,
-            ))
+            assertEquals(
+                "$base:streamGenerateContent?alt=sse",
+                ProviderUrls.vertexStreamGenerateContentUrl(
+                    GeminiProviderSetting.DEFAULT_VERTEX_BASE_URL,
+                    "models/gemini-4-argon",
+                    "my-proj",
+                    location,
+                ),
+            )
+            assertEquals(
+                "$base:countTokens",
+                ProviderUrls.vertexCountTokensUrl(
+                    GeminiProviderSetting.DEFAULT_VERTEX_BASE_URL,
+                    "gemini-4-argon",
+                    "my-proj",
+                    location,
+                ),
+            )
         }
         val scoped = "https://aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/eu"
         assertEquals(
@@ -86,48 +101,45 @@ class VertexGenerateContentTest {
     @Test
     fun vertexPresetsOfferOnlyGemini4InTheConfiguredLocation() {
         val provider = GeminiProviderSetting(
-            id = "vertex", name = "Vertex AI", baseUrl = GeminiProviderSetting.DEFAULT_VERTEX_BASE_URL,
-            endpointMode = GeminiEndpointMode.VERTEX_AI, vertexProject = "my-proj",
+            id = "vertex",
+            name = "Vertex AI",
+            baseUrl = GeminiProviderSetting.DEFAULT_VERTEX_BASE_URL,
+            endpointMode = GeminiEndpointMode.VERTEX_AI,
+            vertexProject = "my-proj",
         )
-        assertEquals(setOf("gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"),
-            OfficialModelCatalog.modelsForProvider(provider).map { it.modelId }.toSet())
-        assertEquals(listOf("gemini-4-argon"),
-            OfficialModelCatalog.modelsForProvider(provider.copy(vertexLocation = "europe-west2")).map { it.modelId })
+        assertEquals(
+            setOf("gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"),
+            OfficialModelCatalog.modelsForProvider(provider).map { it.modelId }.toSet(),
+        )
+        assertEquals(
+            listOf("gemini-4-argon"),
+            OfficialModelCatalog.modelsForProvider(provider.copy(vertexLocation = "europe-west2")).map { it.modelId },
+        )
         assertTrue(OfficialModelCatalog.modelsForProvider(provider.copy(vertexLocation = "us-central1")).isEmpty())
     }
 
     @Test
     fun requestProjectsSystemToolsThinkingAndRejectsUnsupportedEfforts() {
         val capabilities = requireNotNull(GeminiModelCapabilities.reasoningCapabilities("gemini-4-neon"))
-        val tools = JSONArray().put(
-            JSONObject().put("type", "function").put(
-                "function",
-                JSONObject()
-                    .put("name", "lookup")
-                    .put("description", "查询")
-                    .put(
-                        "parameters",
-                        JSONObject()
-                            .put("\$schema", "https://json-schema.org/draft/2020-12/schema")
-                            .put("type", "object")
-                            .put("properties", JSONObject().put("q", JSONObject().put("type", "string")))
-                            .put("oneOf", JSONArray().put(JSONObject().put("required", JSONArray().put("q")))),
-                    ),
+        val tools = listOf(
+            AgentToolDefinition.of(
+                name = "lookup",
+                description = "查询",
+                parameters = JSONObject()
+                    .put("\$schema", "https://json-schema.org/draft/2020-12/schema")
+                    .put("type", "object")
+                    .put("properties", JSONObject().put("q", JSONObject().put("type", "string")))
+                    .put("oneOf", JSONArray().put(JSONObject().put("required", JSONArray().put("q")))),
             ),
         )
-        val messages = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", "系统提示"))
-            .put(
-                JSONObject().put("role", "user").put(
-                    "content",
-                    JSONArray()
-                        .put(JSONObject().put("type", "text").put("text", "看图"))
-                        .put(
-                            JSONObject().put("type", "image_url")
-                                .put("image_url", JSONObject().put("url", "data:image/png;base64,AAAA")),
-                        ),
-                ).also(GeminiEphemeralState::markRunStart),
-            )
+        val messages = listOf(
+            AgentMessage.system("系统提示"),
+            AgentMessage.user(
+                text = "看图",
+                images = listOf(AgentModelClient.ModelImage("data:image/png;base64,AAAA", "image/png", 3)),
+                isRunStart = true,
+            ),
+        )
         val cfg = config().copy(
             model = "gemini-4-neon",
             reasoningCapabilities = capabilities,
@@ -198,35 +210,33 @@ class VertexGenerateContentTest {
         val assistant = VertexGenerateContentStream(events::add)
             .read(ByteArrayInputStream(sse.toByteArray()), AgentRunController())
 
-        assertEquals("tool_calls", assistant.getString("finish_reason"))
-        assertEquals("", assistant.getString("content"))
-        assertEquals("先分析再调用", assistant.getString("reasoning_content"))
+        assertEquals("tool_calls", assistant.rawStopReason)
+        assertEquals("", assistant.textContent)
+        assertEquals("先分析再调用", assistant.reasoningContent)
         assertEquals(0, events.filterIsInstance<ProviderEvent.BlockStart>().count { it.kind == AssistantBlockKind.TEXT })
         val usageEvent = events.filterIsInstance<ProviderEvent.Usage>().single()
-        assertEquals(AgentTokenUsage(contextTokens = 150, inputTokens = 100, outputTokens = 50, reasoningTokens = 30, cachedTokens = 10), usageEvent.usage)
+        assertEquals(
+            AgentTokenUsage(contextTokens = 150, inputTokens = 100, outputTokens = 50, reasoningTokens = 30, cachedTokens = 10),
+            usageEvent.usage,
+        )
 
-        val calls = AgentConversationCodec.parseToolCalls(assistant)
+        val calls = assistant.toolCalls
         assertEquals(1, calls.size)
         val callId = calls.single().id
         val nextResponse = VertexGenerateContentStream({}).read(sse.byteInputStream(), AgentRunController())
-        assertNotEquals(callId, AgentConversationCodec.parseToolCalls(nextResponse).single().id)
+        assertNotEquals(callId, nextResponse.toolCalls.single().id)
         assertEquals("lookup", calls.single().name)
 
         // 构建多轮上下文：旧历史（无签名）+ 当前 run 起点 + 带签名 assistant + 工具结果
-        val oldAssistant = JSONObject().put("role", "assistant").put("content", "旧回答")
-        val currentUser = AgentConversationCodec.userTextMessage("查一下").also(GeminiEphemeralState::markRunStart)
-        val assistantMsg = AgentConversationCodec.assistantHistoryMessage(assistant, calls)
-        val toolResultMsg = JSONObject()
-            .put("role", "tool")
-            .put("tool_call_id", callId)
-            .put("content", """{"ok":true,"value":"结果"}""")
-        val messages = JSONArray()
-            .put(oldAssistant)
-            .put(currentUser)
-            .put(assistantMsg)
-            .put(toolResultMsg)
+        val oldAssistant = AgentMessage.assistant(content = "旧回答")
+        val currentUser = AgentMessage.userText("查一下", isRunStart = true)
+        val toolResultMsg = AgentMessage.ToolResult(
+            toolCallId = callId,
+            content = """{"ok":true,"value":"结果"}""",
+        )
+        val messages = listOf(oldAssistant, currentUser, assistant, toolResultMsg)
 
-        assertTrue(SignedToolContext.hasPendingResponse(JSONArray().put(currentUser).put(assistantMsg)))
+        assertTrue(SignedToolContext.hasPendingResponse(listOf(currentUser, assistant)))
 
         val image = AgentModelClient.ModelImage("data:image/png;base64,AA==", "image/png", 1)
         val contents = VertexContentHistory.contents(messages, mapOf(callId to listOf(image)))
@@ -257,11 +267,13 @@ class VertexGenerateContentTest {
                 runController: AgentRunController,
                 onEvent: (ProviderEvent) -> Unit,
             ): ProviderResponse {
-                assertTrue((0 until request.tools.length()).any { index ->
-                    request.tools.getJSONObject(index).getJSONObject("function").optString("name") == "web_search"
-                })
+                assertTrue(request.tools.any { it.name == "web_search" })
                 sent += VertexGenerateContentRequest.build(
-                    request.effectiveConfig, request.messages, request.effectiveTools, request.purpose, request.toolResultImages,
+                    request.effectiveConfig,
+                    request.messages,
+                    request.effectiveTools,
+                    request.purpose,
+                    request.toolResultImages,
                 ).getJSONArray("contents")
                 val chunk = when (sent.size) {
                     1 -> """{"candidates":[{"content":{"parts":[{"functionCall":{"id":"a","name":"capture_a"},"thoughtSignature":"sig1"},{"functionCall":{"id":"b","name":"capture_b"}}]},"finishReason":"STOP"}]}"""
@@ -304,6 +316,187 @@ class VertexGenerateContentTest {
     }
 
     @Test
+    fun steeringDuringSingleAndParallelToolCallsStaysInSeparateUserTurnWithIntactResponses() {
+        val sent = mutableListOf<JSONArray>()
+        val controller = AgentRunController()
+        val provider = object : AgentProviderClient by VertexGenerateContentProvider {
+            override fun complete(
+                request: ProviderRequest,
+                runController: AgentRunController,
+                onEvent: (ProviderEvent) -> Unit,
+            ): ProviderResponse {
+                sent += VertexGenerateContentRequest.build(
+                    request.effectiveConfig,
+                    request.messages,
+                    request.effectiveTools,
+                    request.purpose,
+                    request.toolResultImages,
+                ).getJSONArray("contents")
+                val chunk = when (sent.size) {
+                    1 -> """{"candidates":[{"content":{"parts":[{"functionCall":{"id":"a","name":"capture_a"},"thoughtSignature":"sig1"},{"functionCall":{"id":"b","name":"capture_b"}}]},"finishReason":"STOP"}]}"""
+                    2 -> """{"candidates":[{"content":{"parts":[{"functionCall":{"id":"c","name":"capture_b"},"thoughtSignature":"sig2"}]},"finishReason":"STOP"}]}"""
+                    else -> """{"candidates":[{"content":{"parts":[{"text":"已按补充完成"}]},"finishReason":"STOP"}]}"""
+                }
+                return ProviderResponse(VertexGenerateContentStream(onEvent).read(sseChunk(chunk).byteInputStream(), runController))
+            }
+        }
+        val tools = JSONArray()
+        for (name in listOf("capture_a", "capture_b")) {
+            tools.put(JSONObject().put("type", "function").put("function", JSONObject().put("name", name)))
+        }
+        var bCallCount = 0
+        val result = AgentModelClient.complete(
+            config = config(),
+            prompt = "检查两项结果",
+            toolExecutor = AgentModelClient.ToolExecutor { call ->
+                when (call.name) {
+                    "capture_a" -> {
+                        controller.steer("改成只分析第二个结果")
+                        AgentModelClient.ToolResult(
+                            """{"ok":true,"source":"a"}""",
+                            listOf(AgentModelClient.ModelImage("data:image/png;base64,AA==", "image/png", 1)),
+                        )
+                    }
+                    else -> {
+                        bCallCount += 1
+                        if (bCallCount == 2) controller.steer("输出简短结论")
+                        AgentModelClient.ToolResult(
+                            """{"ok":true,"source":"b-$bCallCount"}""",
+                            listOf(AgentModelClient.ModelImage("data:image/png;base64,AQ==", "image/png", 1)),
+                        )
+                    }
+                }
+            },
+            additionalTools = tools,
+            provider = provider,
+            runController = controller,
+        )
+
+        assertEquals("已按补充完成", result.content)
+        assertEquals(3, sent.size)
+
+        // Round 2（并行工具调用 + 运行中 steering）：工具结果独占 user turn，steering 落在独立后续 user turn。
+        val round2 = sent[1]
+        assertEquals(4, round2.length())
+        assertEquals(listOf("user", "model", "user", "user"), (0 until round2.length()).map { round2.getJSONObject(it).getString("role") })
+        val round2ToolParts = round2.getJSONObject(2).getJSONArray("parts")
+        assertEquals(2, round2ToolParts.length())
+        val firstResp = round2ToolParts.getJSONObject(0).getJSONObject("functionResponse")
+        val secondResp = round2ToolParts.getJSONObject(1).getJSONObject("functionResponse")
+        assertEquals("a", firstResp.getString("id"))
+        assertEquals("a", firstResp.getJSONObject("response").getString("source"))
+        assertEquals("AA==", firstResp.getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData").getString("data"))
+        assertEquals("b", secondResp.getString("id"))
+        assertEquals("b-1", secondResp.getJSONObject("response").getString("source"))
+        assertEquals("AQ==", secondResp.getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData").getString("data"))
+        assertFalse(round2ToolParts.toString().contains("改成只分析第二个结果"))
+
+        val round2SteerParts = round2.getJSONObject(3).getJSONArray("parts")
+        assertEquals(1, round2SteerParts.length())
+        assertFalse(round2SteerParts.getJSONObject(0).has("functionResponse"))
+        assertTrue(round2SteerParts.getJSONObject(0).getString("text").contains("改成只分析第二个结果"))
+
+        // Round 3（多轮续接 + 单工具调用 + 第二次 steering）：前轮图片已摘除，本轮工具与 steering 各自独立。
+        val round3 = sent[2]
+        assertEquals(7, round3.length())
+        assertEquals(
+            listOf("user", "model", "user", "user", "model", "user", "user"),
+            (0 until round3.length()).map { round3.getJSONObject(it).getString("role") },
+        )
+        val round3FirstBatch = round3.getJSONObject(2).getJSONArray("parts")
+        assertFalse(round3FirstBatch.getJSONObject(0).getJSONObject("functionResponse").has("parts"))
+        assertFalse(round3FirstBatch.getJSONObject(1).getJSONObject("functionResponse").has("parts"))
+        assertTrue(round3.getJSONObject(3).getJSONArray("parts").getJSONObject(0).getString("text").contains("改成只分析第二个结果"))
+
+        val round3SingleResp = round3.getJSONObject(5).getJSONArray("parts").getJSONObject(0).getJSONObject("functionResponse")
+        assertEquals("c", round3SingleResp.getString("id"))
+        assertEquals("b-2", round3SingleResp.getJSONObject("response").getString("source"))
+        assertEquals("AQ==", round3SingleResp.getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData").getString("data"))
+        assertEquals(1, round3.getJSONObject(5).getJSONArray("parts").length())
+
+        val round3SteerParts = round3.getJSONObject(6).getJSONArray("parts")
+        assertEquals(1, round3SteerParts.length())
+        assertTrue(round3SteerParts.getJSONObject(0).getString("text").contains("输出简短结论"))
+    }
+
+    @Test
+    fun outOfOrderParallelResultsAndMultipleSteeringMessagesPreserveCallOrderAndCorrectionOrder() {
+        val sse = sseChunk(
+            """{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"c1","name":"lookup","args":{"q":"1"}},"thoughtSignature":"sig-1"},{"functionCall":{"id":"c2","name":"lookup","args":{"q":"2"}}},{"functionCall":{"id":"c3","name":"lookup","args":{"q":"3"}}}]},"finishReason":"STOP"}]}""",
+        )
+        val assistant = VertexGenerateContentStream({}).read(sse.byteInputStream(), AgentRunController())
+        val callIds = assistant.toolCalls.map { it.id }
+        val img = AgentModelClient.ModelImage("data:image/png;base64,AA==", "image/png", 1)
+
+        val messages = listOf(
+            AgentMessage.userText("并行查三项", isRunStart = true),
+            assistant,
+            AgentMessage.ToolResult(toolCallId = callIds[1], content = """{"idx":2}"""),
+            AgentMessage.userText("第一条纠正", origin = AgentUserTurnOrigin.STEERING),
+            AgentMessage.ToolResult(toolCallId = callIds[2], content = """{"idx":3}"""),
+            AgentMessage.ToolResult(toolCallId = callIds[0], content = """{"idx":1}"""),
+            AgentMessage.userText("第二条纠正", origin = AgentUserTurnOrigin.STEERING),
+        )
+        val contents = VertexContentHistory.contents(messages, mapOf(callIds[0] to listOf(img)))
+
+        assertEquals(4, contents.length())
+        assertEquals(listOf("user", "model", "user", "user"), (0 until contents.length()).map { contents.getJSONObject(it).getString("role") })
+        val fnParts = contents.getJSONObject(2).getJSONArray("parts")
+        assertEquals(3, fnParts.length())
+        assertEquals(
+            listOf("c1", "c2", "c3"),
+            (0 until fnParts.length()).map { fnParts.getJSONObject(it).getJSONObject("functionResponse").getString("id") },
+        )
+        assertEquals(
+            listOf(1, 2, 3),
+            (0 until fnParts.length()).map { fnParts.getJSONObject(it).getJSONObject("functionResponse").getJSONObject("response").getInt("idx") },
+        )
+        assertEquals(
+            "AA==",
+            fnParts.getJSONObject(0).getJSONObject("functionResponse")
+                .getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData").getString("data"),
+        )
+
+        val steerParts = contents.getJSONObject(3).getJSONArray("parts")
+        assertEquals(2, steerParts.length())
+        assertEquals("第一条纠正", steerParts.getJSONObject(0).getString("text"))
+        assertEquals("第二条纠正", steerParts.getJSONObject(1).getString("text"))
+    }
+
+    @Test
+    fun steeringAfterCompactedHistoryWithoutRunStartPreservesLiveSignedToolChain() {
+        val sse = sseChunk(
+            """{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call-post","name":"lookup","args":{"q":"x"}},"thoughtSignature":"sig-post"}]},"finishReason":"STOP"}]}""",
+        )
+        val assistant = VertexGenerateContentStream({}).read(sse.byteInputStream(), AgentRunController())
+        val callId = assistant.toolCalls.single().id
+        val img = AgentModelClient.ModelImage("data:image/png;base64,AA==", "image/png", 1)
+
+        // 模拟上下文压缩后已无 isRunStart=true 的初始用户消息，仅剩摘要、继续指令与当轮工具链 + steering。
+        val messages = listOf(
+            AgentMessage.assistant(content = "[Eta 上下文摘要] 已完成前置步骤"),
+            AgentMessage.userText("继续下一步", origin = AgentUserTurnOrigin.STEERING),
+            assistant,
+            AgentMessage.ToolResult(toolCallId = callId, content = """{"ok":true,"val":"ok"}"""),
+            AgentMessage.userText("改成只核对最后一项", origin = AgentUserTurnOrigin.STEERING),
+        )
+        val contents = VertexContentHistory.contents(messages, mapOf(callId to listOf(img)))
+
+        assertEquals(4, contents.length())
+        assertEquals(listOf("user", "model", "user", "user"), (0 until contents.length()).map { contents.getJSONObject(it).getString("role") })
+        val leadParts = contents.getJSONObject(0).getJSONArray("parts")
+        assertTrue(leadParts.getJSONObject(0).getString("text").contains("历史对话文本记录"))
+        assertEquals("继续下一步", leadParts.getJSONObject(1).getString("text"))
+        val modelPart = contents.getJSONObject(1).getJSONArray("parts").getJSONObject(0)
+        assertEquals("sig-post", modelPart.getString("thoughtSignature"))
+        val fnResp = contents.getJSONObject(2).getJSONArray("parts").getJSONObject(0).getJSONObject("functionResponse")
+        assertEquals("call-post", fnResp.getString("id"))
+        assertEquals("ok", fnResp.getJSONObject("response").getString("val"))
+        assertEquals("AA==", fnResp.getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData").getString("data"))
+        assertEquals("改成只核对最后一项", contents.getJSONObject(3).getJSONArray("parts").getJSONObject(0).getString("text"))
+    }
+
+    @Test
     fun streamRequiresNaturalStopBeforeReturningTextOrToolCalls() {
         val call = sseChunk(
             """{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"值"}},"thoughtSignature":"fixture"}]}}]}""",
@@ -334,7 +527,7 @@ class VertexGenerateContentTest {
         val finished = sseChunk("""{"candidates":[{"finishReason":"STOP"}]}""")
         val first = VertexGenerateContentStream({}).read((call + finished).byteInputStream(), AgentRunController())
         val second = VertexGenerateContentStream({}).read((call + finished).byteInputStream(), AgentRunController())
-        assertNotEquals(AgentConversationCodec.parseToolCalls(first).single().id, AgentConversationCodec.parseToolCalls(second).single().id)
+        assertNotEquals(first.toolCalls.single().id, second.toolCalls.single().id)
     }
 
     @Test
@@ -366,8 +559,7 @@ class VertexGenerateContentTest {
         try {
             val request = ProviderRequest(
                 config().copy(baseUrl = "http://127.0.0.1:${server.address.port}/v1beta1", vertexProject = ""),
-                JSONArray().put(AgentConversationCodec.userTextMessage("你好")),
-                JSONArray(),
+                listOf(AgentMessage.userText("你好")),
             )
             for (httpStatus in listOf(404, 307)) {
                 nextStatus.set(httpStatus)
@@ -378,7 +570,7 @@ class VertexGenerateContentTest {
             }
             nextStatus.set(200)
             val response = VertexGenerateContentProvider.complete(request, AgentRunController()) {}
-            assertEquals("已完成", response.assistantMessage.getString("content"))
+            assertEquals("已完成", response.assistantMessage.textContent)
             assertEquals(List(3) { "/v1beta1/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse" }, requestedPaths)
         } finally {
             server.stop(0)

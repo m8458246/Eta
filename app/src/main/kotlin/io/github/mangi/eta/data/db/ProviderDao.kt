@@ -55,11 +55,28 @@ internal interface ProviderDao {
     @Update
     suspend fun updateProvider(provider: ProviderEntity): Int
 
+    /** 仅更新排序列，避免 OnConflictStrategy.REPLACE 触发 provider_models 外键级联删除。 */
+    @Query("UPDATE model_providers SET sort_order = :sortOrder WHERE id = :id")
+    suspend fun updateProviderSortOrder(id: String, sortOrder: Int)
+
+    @Transaction
+    suspend fun updateProviderSortOrders(orderedIds: List<String>) {
+        orderedIds.forEachIndexed { index, id ->
+            updateProviderSortOrder(id = id, sortOrder = index)
+        }
+    }
+
     @Query(
         "UPDATE model_providers SET auth_mode = :authMode, is_enabled = :isEnabled " +
             "WHERE id = :providerId AND auth_mode = 'api_key' AND api_key = '' AND is_enabled = 0"
     )
     suspend fun activateRestoredOAuthProvider(providerId: String, authMode: String, isEnabled: Boolean): Int
+
+    @Query(
+        "UPDATE model_providers SET system_prompt = '' " +
+            "WHERE TRIM(COALESCE(system_prompt, '')) IN (:legacyPrompts)"
+    )
+    suspend fun clearLegacySystemPrompts(legacyPrompts: List<String>): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertModels(models: List<ProviderModelEntity>)

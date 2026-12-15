@@ -2,6 +2,7 @@ package io.github.mangi.eta.agent.model.provider
 
 import io.github.mangi.eta.R
 import io.github.mangi.eta.core.AppStrings
+import io.github.mangi.eta.data.model.ApiProtocol
 import io.github.mangi.eta.data.model.GeminiProviderSetting
 import io.github.mangi.eta.data.provider.GeminiModelCapabilities
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -14,6 +15,11 @@ internal object ProviderUrls {
 
     fun normalizeBaseUrl(baseUrl: String): String =
         baseUrl.trim().trimEnd('/')
+
+    fun isValidHttpBaseUrl(baseUrl: String): Boolean {
+        val url = normalizeBaseUrl(baseUrl).toHttpUrlOrNull() ?: return false
+        return url.host.isNotBlank()
+    }
 
     fun openAiChatCompletionsUrl(baseUrl: String): String =
         appendPath(baseUrl, "chat/completions")
@@ -34,16 +40,61 @@ internal object ProviderUrls {
         appendPath(baseUrl, "api/v1/services/aigc/multimodal-generation/generation")
 
     fun anthropicMessagesUrl(baseUrl: String): String =
-        appendPath(baseUrl, "v1/messages")
+        appendAnthropicV1Path(baseUrl, "messages")
 
     fun anthropicModelsUrl(baseUrl: String): String =
-        appendPath(baseUrl, "v1/models")
+        appendAnthropicV1Path(baseUrl, "models")
+
+    fun previewInferenceUrl(
+        protocol: ApiProtocol,
+        baseUrl: String,
+        vertexProject: String = "",
+        vertexLocation: String = GeminiProviderSetting.DEFAULT_VERTEX_LOCATION,
+        model: String = "{model}",
+    ): String? {
+        val normalized = normalizeBaseUrl(baseUrl)
+        if (!isValidHttpBaseUrl(normalized)) return null
+        return when (protocol) {
+            ApiProtocol.OPENAI_RESPONSES -> openAiResponsesUrl(normalized)
+            ApiProtocol.ANTHROPIC_MESSAGES -> anthropicMessagesUrl(normalized)
+            ApiProtocol.OPENAI_CHAT_COMPLETIONS -> openAiChatCompletionsUrl(normalized)
+            ApiProtocol.GEMINI_INTERACTIONS -> geminiInteractionsUrl(normalized)
+            ApiProtocol.GEMINI_GENERATE_CONTENT -> geminiStreamGenerateContentUrl(normalized, model)
+            ApiProtocol.GEMINI_VERTEX_AI -> {
+                val apiBase = if (isOfficialVertexBaseUrl(normalized) &&
+                    normalized.toHttpUrlOrNull()?.encodedPath == "/"
+                ) {
+                    appendPath(normalized, GeminiProviderSetting.DEFAULT_VERTEX_BASE_URL.substringAfterLast('/'))
+                } else {
+                    normalized
+                }
+                "${vertexModelBaseUrl(apiBase, model, vertexProject, vertexLocation)}:streamGenerateContent?alt=sse"
+            }
+        }
+    }
 
     fun geminiInteractionsUrl(baseUrl: String): String =
         appendPath(baseUrl, "interactions")
 
-    fun geminiModelsUrl(baseUrl: String): String =
-        appendPath(baseUrl, "models")
+    fun geminiStreamGenerateContentUrl(baseUrl: String, model: String): String {
+        val normalizedBase = ensureGeminiVersionBase(normalizeBaseUrl(baseUrl))
+        val normalizedModel = GeminiModelCapabilities.normalize(model).trim('/')
+        return "${appendPath(normalizedBase, "models/$normalizedModel")}:streamGenerateContent?alt=sse"
+    }
+
+    fun geminiModelsUrl(baseUrl: String): String {
+        val normalized = normalizeBaseUrl(baseUrl)
+        val parsed = normalized.toHttpUrlOrNull()
+        val versioned = if (parsed != null &&
+            parsed.host.equals("generativelanguage.googleapis.com", ignoreCase = true) &&
+            parsed.encodedPath.trimEnd('/').isEmpty()
+        ) {
+            appendPath(normalized, "v1beta")
+        } else {
+            normalized
+        }
+        return appendPath(versioned, "models")
+    }
 
     fun vertexStreamGenerateContentUrl(
         baseUrl: String,
@@ -162,6 +213,22 @@ internal object ProviderUrls {
 
     private fun isOfficialVertexHost(host: String): Boolean = host == OFFICIAL_VERTEX_HOST ||
         host.endsWith("-$OFFICIAL_VERTEX_HOST") || host in setOf("aiplatform.us.rep.googleapis.com", "aiplatform.eu.rep.googleapis.com")
+
+    /** 兼容官方根地址（无 /v1）与第三方/目录常见的 /v1 结尾地址，避免拼出重复的 /v1/v1。 */
+    private fun appendAnthropicV1Path(baseUrl: String, endpoint: String): String {
+        val normalized = normalizeBaseUrl(baseUrl)
+        val encodedPath = normalized.toHttpUrlOrNull()?.encodedPath?.trimEnd('/').orEmpty()
+        return if (encodedPath.equals("/v1", ignoreCase = true) || encodedPath.endsWith("/v1", ignoreCase = true)) {
+            appendPath(normalized, endpoint)
+        } else {
+            appendPath(normalized, "v1/$endpoint")
+        }
+    }
+
+    private fun ensureGeminiVersionBase(normalizedBase: String): String {
+        val encodedPath = normalizedBase.toHttpUrlOrNull()?.encodedPath?.trimEnd('/').orEmpty()
+        return if (encodedPath.isEmpty()) appendPath(normalizedBase, "v1beta") else normalizedBase
+    }
 
     private fun appendPath(baseUrl: String, path: String): String =
         "${normalizeBaseUrl(baseUrl)}/${path.trimStart('/')}"

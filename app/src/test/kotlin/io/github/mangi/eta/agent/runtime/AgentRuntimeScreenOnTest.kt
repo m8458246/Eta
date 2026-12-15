@@ -9,6 +9,7 @@ import io.github.mangi.eta.agent.overlay.AgentOverlayPhase
 import io.github.mangi.eta.agent.overlay.AgentOverlayState
 import io.github.mangi.eta.agent.overlay.AgentOverlayStatus
 import io.github.mangi.eta.config.Prefs
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -26,6 +27,12 @@ import io.github.mangi.eta.agent.runtime.ipc.AgentRuntimeWire
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], application = Application::class)
 class AgentRuntimeScreenOnTest {
+    /** 操作权协调器是进程级的：正常结束的运行不会被服务销毁时取消，需在此关闭，否则后续测试会一直排队等待。 */
+    private val guiRuns = mutableListOf<GuiControlCoordinator.RunControl>()
+
+    @After
+    fun closeGuiRuns() = guiRuns.forEach { it.close() }
+
     @Test
     fun pauseResumeAndCancellationUpdateWindowAndWakeLockState() {
         ShadowPowerManager.reset()
@@ -239,6 +246,84 @@ class AgentRuntimeScreenOnTest {
         } finally {
             serviceController.destroy()
         }
+        assertFalse(GuiControlCoordinator.shared.state.value.userPaused)
+    }
+
+    @Test
+    fun guiRunReleasingControlOrFinalizingDoesNotFlashLiveUpdateBeforeResultCard() {
+        val serviceController = Robolectric.buildService(AgentRuntimeService::class.java).create()
+        try {
+            val service = serviceController.get()
+            val guiCoordinator = service.field<GuiControlCoordinator>("guiControl")
+            val guiRun = service.registerRun("gui-only-run", ownsGui = false).apply {
+                overlayState = overlayState.copy(status = AgentOverlayStatus.GeneratingAnswer)
+            }
+            val guiControl = guiCoordinator.openRun(guiRun.runId, guiRun.session.controller).also(guiRuns::add)
+            guiControl.withAction { }
+            service.assertExecutionStatus(AgentOverlayStatus.GeneratingAnswer, 1)
+            assertTrue(executionSuppressed())
+
+            // 模拟模型在最终回复前主动调用 release_gui，或 finally 在 session.complete 之前释放控制权
+            guiControl.release()
+            shadowOf(Looper.getMainLooper()).idle()
+            service.assertExecutionStatus(AgentOverlayStatus.GeneratingAnswer, 1)
+            assertTrue(executionSuppressed())
+
+            guiRun.markFinalizing()
+            service.assertExecutionStatus(AgentOverlayStatus.GeneratingAnswer, 1)
+            assertTrue(executionSuppressed())
+
+            guiRun.session.complete(AgentRuntimeWire.RunResult(guiRun.runId, true, "完成"))
+            service.assertExecutionStatus(null, 0)
+        } finally {
+            serviceController.destroy()
+        }
+    }
+
+    @Test
+    fun resultCardSuppressesLiveUpdateAndRestoresConcurrentBackgroundRunOnDismiss() {
+        val serviceController = Robolectric.buildService(AgentRuntimeService::class.java).create()
+        try {
+            val service = serviceController.get()
+            val guiCoordinator = service.field<GuiControlCoordinator>("guiControl")
+            // 故意先注册 GUI run 再注册纯后台任务，验证释放控制权后不会受入队顺序影响
+            val guiRun = service.registerRun("gui-first", ownsGui = false).apply {
+                overlayState = overlayState.copy(status = AgentOverlayStatus.GeneratingAnswer)
+            }
+            val background = service.registerRun("background-second", ownsGui = false).apply {
+                overlayState = overlayState.copy(status = AgentOverlayStatus.RunningTool("terminal_job"))
+            }
+            val guiControl = guiCoordinator.openRun(guiRun.runId, guiRun.session.controller).also(guiRuns::add)
+            guiControl.withAction { }
+            service.assertExecutionStatus(AgentOverlayStatus.GeneratingAnswer, 2)
+            assertTrue(executionSuppressed())
+
+            guiControl.release()
+            shadowOf(Looper.getMainLooper()).idle()
+            service.assertExecutionStatus(background.overlayState.status, 2)
+            assertFalse(executionSuppressed())
+
+            // GUI run 结束并展示结果卡片期间，即使存在并发后台任务也压制灵动岛
+            guiRun.session.complete(AgentRuntimeWire.RunResult(guiRun.runId, true, "完成"))
+            service.overlayHost.resultCardView = ComposeView(service)
+            service.assertExecutionStatus(background.overlayState.status, 1)
+            assertTrue(executionSuppressed())
+
+            // 关闭结果卡片后，剩余并发后台任务自动恢复灵动岛提升
+            service.invoke("dismissAndStop")
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(service.overlayHost.isResultCardVisible)
+            assertFalse(executionSuppressed())
+
+            background.markFinalizing()
+            service.assertExecutionStatus(background.overlayState.status, 1)
+            assertTrue(executionSuppressed())
+
+            background.session.complete(AgentRuntimeWire.RunResult(background.runId, true, "完成"))
+            service.assertExecutionStatus(null, 0)
+        } finally {
+            serviceController.destroy()
+        }
     }
 
     private fun AgentRuntimeService.assertExecutionStatus(status: AgentOverlayStatus?, activeRunCount: Int) {
@@ -266,7 +351,7 @@ class AgentRuntimeScreenOnTest {
         )
         val run = (registry.admit(request) { RuntimeRunRegistry.Run(request, session) } as RuntimeRunRegistry.Admission.Accepted).run
         run.prepared(request)
-        if (ownsGui) field<GuiControlCoordinator>("guiControl").openRun(runId, session.controller).withAction { }
+        if (ownsGui) field<GuiControlCoordinator>("guiControl").openRun(runId, session.controller).also(guiRuns::add).withAction { }
         shadowOf(Looper.getMainLooper()).idle()
         return run
     }

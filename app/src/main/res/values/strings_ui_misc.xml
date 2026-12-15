@@ -39,6 +39,12 @@
   <string name="catalog_i18n_models_selected">Models (%1$d / %2$d selected)</string>
   <string name="catalog_i18n_no_matching_models">No matching models found</string>
   <string name="catalog_i18n_context_tokens">%1$s tokens context</string>
+  <string name="catalog_i18n_protocol_mixed">%1$s (some models route via %2$s)</string>
+  <string name="catalog_i18n_filter_all">All (%1$d)</string>
+  <string name="catalog_i18n_reasoning_efforts">Reasoning %1$s</string>
+  <string name="catalog_i18n_reasoning_toggle">Toggleable reasoning</string>
+  <string name="catalog_i18n_reasoning_always_on">Always-on reasoning</string>
+  <string name="catalog_i18n_reasoning_supported">Reasoning</string>
   <string name="catalog_i18n_source_snapshot">Built-in catalog snapshot</string>
   <string name="catalog_i18n_source_cache">Local cached catalog</string>
   <string name="catalog_i18n_source_online">Online catalog</string>
@@ -59,9 +65,36 @@
 
   <!-- Providers -->
   <string name="provider_i18n_builtin_bailian">Alibaba Bailian</string>
+  <string name="provider_i18n_builtin_volcengine">Volcengine Ark</string>
+  <string name="provider_i18n_builtin_zhipu">Zhipu AI</string>
+  <string name="provider_i18n_builtin_hunyuan">Tencent Hunyuan</string>
   <string name="provider_i18n_builtin_siliconflow">SiliconFlow</string>
+  <string name="provider_i18n_reorder">Reorder providers</string>
+  <string name="provider_i18n_reorder_done">Done reordering</string>
+  <string name="provider_i18n_reorder_hint">Drag handle or tap arrows to reorder</string>
+  <string name="provider_i18n_move_up">Move up</string>
+  <string name="provider_i18n_move_down">Move down</string>
+  <string name="provider_i18n_drag_handle">Drag to reorder</string>
+  <string name="provider_i18n_enabled_count">Enabled (%1$d)</string>
+  <string name="provider_i18n_disabled_count">Disabled (%1$d)</string>
   <string name="provider_i18n_add_gemini">Add Gemini</string>
   <string name="provider_i18n_add_gemini_summary">Supports Google AI Studio and Vertex AI</string>
+  <string name="provider_i18n_add_custom">Add custom provider</string>
+  <string name="provider_i18n_add_custom_summary">Supports Messages, Responses, Chat, and Gemini APIs</string>
+  <string name="provider_i18n_api_protocol">API protocol</string>
+  <string name="provider_i18n_protocol_responses_summary">Standard protocol</string>
+  <string name="provider_i18n_protocol_messages_summary">Standard protocol</string>
+  <string name="provider_i18n_protocol_chat_summary">Legacy protocol</string>
+  <string name="provider_i18n_protocol_gemini_summary">Modern API</string>
+  <string name="provider_i18n_protocol_gemini_generate_summary">Legacy API</string>
+  <string name="provider_i18n_protocol_vertex_summary">Enterprise platform</string>
+  <string name="provider_i18n_base_url_example">Example: %1$s</string>
+  <string name="provider_i18n_multi_protocol">Multi-protocol</string>
+  <string name="provider_i18n_model_protocol_title">API protocol</string>
+  <string name="provider_i18n_model_protocol_inherit">Follow provider</string>
+  <string name="provider_i18n_model_protocol_inherit_hint">Using provider default: %1$s</string>
+  <string name="provider_i18n_model_base_url_override_label">Custom Base URL (optional; leave blank to use provider URL)</string>
+  <string name="repo_err_model_protocol_invalid">Unsupported model API protocol</string>
   <string name="provider_i18n_account_title">%1$s account</string>
   <string name="provider_i18n_login_loading">Checking sign-in status…</string>
   <string name="provider_i18n_login_saving">Saving configuration…</string>
@@ -169,10 +202,6 @@
   <string name="stats_duration_min_sec">%1$dm %2$ds</string>
 
   <!-- Subagent -->
-  <string name="subagent_i18n_explore_summary">Read-only exploration and multi-source search</string>
-  <string name="subagent_i18n_coder_summary">Engineering tasks, file editing, and terminal execution</string>
-  <string name="subagent_i18n_plan_summary">Read-only architecture analysis and step-by-step planning</string>
-  <string name="subagent_i18n_ephemeral_summary">Temporary specialized Subagent</string>
   <string name="subagent_i18n_reasoning_auto">Auto</string>
   <string name="subagent_i18n_action_thinking">Thinking…</string>
   <string name="subagent_i18n_action_thinking_round">Thinking (round %1$d)…</string>
@@ -187,7 +216,7 @@
   <string name="workstep_exec_done_label">Completed</string>
 
   <!-- General UI & misc -->
-  <string name="ui_misc_route_subagents">Subagent</string>
+  <string name="ui_misc_route_subagents">Subagents</string>
   <string name="ui_misc_route_character_detail">Character details</string>
   <string name="ui_misc_route_character_editor">Edit character</string>
   <string name="ui_misc_route_character_persona">My persona</string>
@@ -211,15 +240,31 @@
   <string name="ui_misc_tool_read_personal_item_desc">Read the full entry of a previous search result.</string>
   <string name="ui_misc_tool_summarize_bills">Summarize bills</string>
   <string name="ui_misc_tool_summarize_bills_desc">Accurately aggregate indexed bills by time range and keywords.</string>
+  <string name="ui_misc_tool_device_info">Device info</string>
+  <string name="ui_misc_tool_device_info_desc">Read battery, storage, network, app details, display/sound/switch states, memory/storage rankings, system settings, and logs.</string>
+  <string name="ui_misc_tool_device_control">Device control</string>
+  <string name="ui_misc_tool_device_control_desc">Control volume, media playback, flashlight, brightness, screen timeout, ringer, DND, hotspot, system switches/settings, and app state.</string>
+  <string name="ui_misc_tool_calendar">Calendar</string>
+  <string name="ui_misc_tool_calendar_desc">List calendars, search and read events, and create, batch-create, update, or delete calendar events.</string>
+  <string name="ui_misc_tool_alarm">Alarms &amp; timers</string>
+  <string name="ui_misc_tool_alarm_desc">List alarms and timers, create new alarms or countdowns, adjust time, toggle, or delete alarms.</string>
+  <string name="ui_misc_tool_note">System notes</string>
+  <string name="ui_misc_tool_note_desc">Search, read, create, and recycle system notes.</string>
+  <string name="ui_misc_tool_personal_search">Personal search</string>
+  <string name="ui_misc_tool_personal_search_desc">Search notification history, SMS, contacts, calls, photos, files, clipboard, orders, bills, todos, travel, and system memories.</string>
+  <string name="ui_misc_tool_personal_activity">Personal activity</string>
+  <string name="ui_misc_tool_personal_activity_desc">Read app usage statistics, recent apps, health summary, recent location, and device environment.</string>
+  <string name="ui_misc_tool_read_credentials">Credentials &amp; OTP</string>
+  <string name="ui_misc_tool_read_credentials_desc">Extract recent SMS verification codes and read saved Wi-Fi passwords.</string>
   <string name="ui_misc_tool_character_memory_get">Read story memory</string>
   <string name="ui_misc_tool_character_memory_get_desc">Character chats only. Read long-term story events and relationships for the current character.</string>
   <string name="ui_misc_tool_character_memory_write">Update story memory</string>
   <string name="ui_misc_tool_character_memory_write_desc">Character chats only. Update the current character’s story memory without writing to MEMORY.md.</string>
-  <string name="ui_misc_perm_calendar_title">Calendar access</string>
-  <string name="ui_misc_perm_calendar_summary">Read schedules and create or edit events and reminders; falls back to Root channel only if Root is granted.</string>
+  <string name="ui_misc_perm_calendar_title">Calendar</string>
+  <string name="ui_misc_perm_calendar_summary">Read, create, and edit events and reminders</string>
   <string name="ui_misc_perm_action_authorize">Grant</string>
-  <string name="ui_misc_perm_dnd_title">Do Not Disturb access</string>
-  <string name="ui_misc_perm_dnd_summary">Allows switching between silent, vibrate, and ring modes without Root.</string>
+  <string name="ui_misc_perm_dnd_title">Do Not Disturb</string>
+  <string name="ui_misc_perm_dnd_summary">Switch silent, vibrate, and ring modes</string>
   <string name="ui_misc_not_enabled">Off</string>
   <string name="ui_misc_enabled_with_value">On · %1$s</string>
   <string name="ui_misc_saving">Saving…</string>

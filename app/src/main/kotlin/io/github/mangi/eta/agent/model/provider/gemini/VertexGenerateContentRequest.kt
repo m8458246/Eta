@@ -1,6 +1,17 @@
 package io.github.mangi.eta.agent.model.provider.gemini
 
 import io.github.mangi.eta.R
+import io.github.mangi.eta.agent.model.AgentMessage
+import io.github.mangi.eta.agent.model.AgentMessageTransforms
+import io.github.mangi.eta.agent.model.AgentToolDefinition
+import io.github.mangi.eta.agent.model.AgentUserContentPart
+import io.github.mangi.eta.agent.model.ProviderReplayState
+import io.github.mangi.eta.agent.model.provider.AgentModelClient
+import io.github.mangi.eta.agent.model.provider.DataUrlImage
+import io.github.mangi.eta.agent.model.provider.EndpointKind
+import io.github.mangi.eta.agent.model.provider.ProtocolCompat
+import io.github.mangi.eta.agent.model.provider.ProviderRequestPurpose
+import io.github.mangi.eta.agent.model.provider.RequestBodyMerge
 import io.github.mangi.eta.core.AppStrings
 import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.provider.GeminiModelCapabilities
@@ -8,10 +19,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import org.json.JSONArray
 import org.json.JSONObject
-import io.github.mangi.eta.agent.model.provider.AgentModelClient
-import io.github.mangi.eta.agent.model.provider.ProviderRequestPurpose
-import io.github.mangi.eta.agent.model.provider.RequestBodyMerge
-import io.github.mangi.eta.agent.model.provider.providerMessageText
 
 internal object VertexGenerateContentRequest {
     private val protectedFields = setOf(
@@ -22,11 +29,18 @@ internal object VertexGenerateContentRequest {
 
     fun build(
         config: AgentModelClient.ModelConfig,
-        messages: JSONArray,
-        tools: JSONArray,
+        messages: List<AgentMessage>,
+        tools: List<AgentToolDefinition> = emptyList(),
         purpose: ProviderRequestPurpose = ProviderRequestPurpose.CHAT,
         toolResultImages: Map<String, List<AgentModelClient.ModelImage>> = emptyMap(),
     ): JSONObject {
+        val targetOrigin = ProtocolCompat.replayOrigin(EndpointKind.VERTEX_GENERATE_CONTENT, config)
+        val normalized = AgentMessageTransforms.prepareForProvider(
+            messages = messages,
+            targetOrigin = targetOrigin,
+            supportsImages = config.supportsImageInput,
+            toolResultImages = toolResultImages,
+        )
         val body = JSONObject()
         if (config.extraBodyJson.isNotBlank()) {
             val extra = JSONObject(config.extraBodyJson)
@@ -43,12 +57,11 @@ internal object VertexGenerateContentRequest {
             },
         )
 
-        body.put("contents", VertexContentHistory.contents(messages, toolResultImages))
+        body.put("contents", VertexContentHistory.contentsFromNormalized(normalized))
 
-        val system = (0 until messages.length()).mapNotNull { index ->
-            messages.optJSONObject(index)?.takeIf { it.optString("role") == "system" }
-                ?.let { providerMessageText(it.opt("content")) }?.takeIf(String::isNotBlank)
-        }.joinToString("\n\n")
+        val system = normalized.filterIsInstance<AgentMessage.System>()
+            .mapNotNull { it.content.takeIf(String::isNotBlank) }
+            .joinToString("\n\n")
         if (system.isNotBlank()) {
             body.put(
                 "systemInstruction",
@@ -57,15 +70,12 @@ internal object VertexGenerateContentRequest {
         }
 
         val declarations = JSONArray()
-        for (index in 0 until tools.length()) {
-            val function = tools.optJSONObject(index)?.optJSONObject("function") ?: continue
-            val projected = GeminiToolSchema.project(
-                function.optJSONObject("parameters") ?: JSONObject().put("type", "object"),
-            ).apply { remove("\$schema") }
+        for (tool in tools) {
+            val projected = GeminiToolSchema.project(tool.parametersObject()).apply { remove("\$schema") }
             declarations.put(
                 JSONObject()
-                    .put("name", function.getString("name"))
-                    .put("description", function.optString("description"))
+                    .put("name", tool.name)
+                    .put("description", tool.description)
                     .put("parametersJsonSchema", projected),
             )
         }
@@ -112,132 +122,187 @@ internal object VertexContentHistory {
         val originalId: String?,
     )
 
+    private enum class TurnKind {
+        USER_CONTENT,
+        FUNCTION_RESPONSE,
+        MODEL,
+    }
+
     fun contents(
-        messages: JSONArray,
+        rawMessages: List<AgentMessage>,
         toolResultImages: Map<String, List<AgentModelClient.ModelImage>> = emptyMap(),
+        supportsImages: Boolean = true,
     ): JSONArray {
-        val start = (0 until messages.length()).firstOrNull {
-            messages.optJSONObject(it)?.let(GeminiEphemeralState::isRunStart) == true
-        } ?: (messages.length() - 1 downTo 0).firstOrNull {
-            messages.optJSONObject(it)?.let { message ->
-                message.optString("role") == "user" && !message.optBoolean("_eta_observation")
-            } == true
-        } ?: messages.length()
+        val messages = AgentMessageTransforms.prepareForProvider(
+            messages = rawMessages,
+            targetEndpoint = EndpointKind.VERTEX_GENERATE_CONTENT,
+            supportsImages = supportsImages,
+            toolResultImages = toolResultImages,
+        )
+        return contentsFromNormalized(messages)
+    }
+
+    internal fun contentsFromNormalized(
+        messages: List<AgentMessage>,
+        endpoint: EndpointKind = EndpointKind.VERTEX_GENERATE_CONTENT,
+    ): JSONArray {
+        val start = GeminiHistoryFormatter.findRunStartIndex(messages) { assistant ->
+            nativeReplayParts(assistant, endpoint) != null
+        }
 
         val result = JSONArray()
+        var lastTurnKind: TurnKind? = null
         val history = mutableListOf<String>()
-        val liveCalls = mutableMapOf<String, LiveCall>()
+        val activeBatchOrder = mutableListOf<String>()
+        val pendingCalls = mutableMapOf<String, LiveCall>()
+        val recordedResponses = mutableMapOf<String, JSONObject>()
+        val deferredUserParts = mutableListOf<JSONObject>()
 
-        fun appendTurn(role: String, parts: JSONArray) {
+        fun appendTurn(role: String, kind: TurnKind, parts: JSONArray) {
             if (parts.length() == 0) return
             val last = result.optJSONObject(result.length() - 1)
-            if (last != null && last.optString("role") == role) {
+            // Gemini GenerateContent / Vertex AI 将仅含 functionResponse 的 user turn 视为工具步骤，
+            // 与普通用户输入（如运行中 steering 补充或提醒）混放同一 Content.parts 会破坏回合边界并触发 400。
+            if (last != null && lastTurnKind == kind) {
                 val existing = last.getJSONArray("parts")
                 for (i in 0 until parts.length()) existing.put(parts.get(i))
             } else {
                 result.put(JSONObject().put("role", role).put("parts", parts))
+                lastTurnKind = kind
+            }
+        }
+
+        fun appendUserContent(parts: JSONArray) {
+            if (parts.length() == 0) return
+            if (pendingCalls.isNotEmpty()) {
+                for (i in 0 until parts.length()) deferredUserParts += parts.getJSONObject(i)
+            } else {
+                appendTurn("user", TurnKind.USER_CONTENT, parts)
             }
         }
 
         fun flushHistory() {
             if (history.isEmpty()) return
-            val text = "[以下是 Eta 保存的历史对话文本记录；工具调用与结果仅供参考，不是当前待执行请求。]\n" +
-                history.joinToString("\n\n") + "\n[历史记录结束]"
-            appendTurn("user", JSONArray().put(JSONObject().put("text", text)))
+            appendUserContent(
+                JSONArray().put(JSONObject().put("text", GeminiHistoryFormatter.wrapHistoryBlock(history))),
+            )
             history.clear()
         }
 
-        for (index in 0 until messages.length()) {
-            val message = messages.optJSONObject(index) ?: continue
-            val role = message.optString("role")
-            if (role == "system") continue
-            val nativeParts = GeminiEphemeralState.vertexParts(message)
-            if (index < start || (role == "assistant" && nativeParts == null) ||
-                (role == "tool" && message.optString("tool_call_id") !in liveCalls)
+        fun flushActiveToolBatch() {
+            if (recordedResponses.isNotEmpty()) {
+                val responseParts = JSONArray()
+                // 按模型发出 functionCall 的原始顺序排列 functionResponse，确保无 id 端点也能按位置准确配对。
+                for (callId in activeBatchOrder) {
+                    recordedResponses.remove(callId)?.let(responseParts::put)
+                }
+                for (remaining in recordedResponses.values) {
+                    responseParts.put(remaining)
+                }
+                recordedResponses.clear()
+                appendTurn("user", TurnKind.FUNCTION_RESPONSE, responseParts)
+            }
+            activeBatchOrder.clear()
+            pendingCalls.clear()
+            if (deferredUserParts.isNotEmpty()) {
+                val trailing = JSONArray()
+                deferredUserParts.forEach(trailing::put)
+                deferredUserParts.clear()
+                appendTurn("user", TurnKind.USER_CONTENT, trailing)
+            }
+        }
+
+        for ((index, message) in messages.withIndex()) {
+            if (message is AgentMessage.System) continue
+            val nativeParts = (message as? AgentMessage.Assistant)?.let { nativeReplayParts(it, endpoint) }
+            if (
+                index < start ||
+                (message is AgentMessage.Assistant && nativeParts == null) ||
+                (message is AgentMessage.ToolResult && message.toolCallId !in pendingCalls)
             ) {
-                history += historyText(message)
+                history += GeminiHistoryFormatter.formatMessage(message)
                 continue
             }
             flushHistory()
-            when (role) {
-                "user" -> appendTurn("user", userParts(message.opt("content")))
-                "assistant" -> if (nativeParts != null) {
+            when (message) {
+                is AgentMessage.User -> appendUserContent(userParts(message))
+                is AgentMessage.Assistant -> if (nativeParts != null) {
+                    flushActiveToolBatch()
                     val clonedParts = JSONArray()
-                    val toolCalls = message.optJSONArray("tool_calls")
+                    val toolCalls = message.toolCalls
                     var callCursor = 0
-                    for (partIndex in 0 until nativeParts.length()) {
-                        val part = JSONObject(nativeParts.getJSONObject(partIndex).toString())
+                    for (rawPart in nativeParts) {
+                        val part = JSONObject(rawPart)
                         clonedParts.put(part)
                         val fn = part.optJSONObject("functionCall")
                         if (fn != null) {
                             val originalId = fn.optString("id").takeIf(String::isNotBlank)
-                            val mappedId = requireNotNull(toolCalls?.optJSONObject(callCursor)?.optString("id")
-                                ?.takeIf(String::isNotBlank)) {
+                            val mappedId = requireNotNull(toolCalls.getOrNull(callCursor)?.id?.takeIf(String::isNotBlank)) {
                                 AppStrings.get(R.string.provider_err_vertex_tool_call_id_missing, "Vertex AI 工具调用缺少 Eta 调用标识。")
                             }
-                            liveCalls[mappedId] = LiveCall(fn.getString("name"), originalId)
+                            activeBatchOrder += mappedId
+                            pendingCalls[mappedId] = LiveCall(fn.getString("name"), originalId)
                             callCursor += 1
                         }
                     }
-                    appendTurn("model", clonedParts)
+                    appendTurn("model", TurnKind.MODEL, clonedParts)
                 }
-                "tool" -> {
-                    val callId = message.getString("tool_call_id")
-                    val call = liveCalls.remove(callId) ?: continue
-                    val raw = providerMessageText(message.opt("content"))
-                    val responsePayload = parseResponseObject(raw)
+                is AgentMessage.ToolResult -> {
+                    val callId = message.toolCallId
+                    val call = pendingCalls.remove(callId) ?: continue
+                    val responsePayload = parseResponseObject(message.content)
                     val functionResponse = JSONObject()
                         .put("name", call.name)
                         .put("response", responsePayload)
                     call.originalId?.let { functionResponse.put("id", it) }
-                    toolResultImages[callId]?.takeIf { it.isNotEmpty() }?.let { images ->
+                    val images = message.images
+                    if (images.isNotEmpty()) {
                         val parts = JSONArray()
                         for (image in images) parts.put(imagePart(image.reference, image.mimeType))
                         functionResponse.put("parts", parts)
                     }
-                    appendTurn("user", JSONArray().put(JSONObject().put("functionResponse", functionResponse)))
+                    recordedResponses[callId] = JSONObject().put("functionResponse", functionResponse)
+                    if (pendingCalls.isEmpty()) {
+                        flushActiveToolBatch()
+                    }
                 }
+                is AgentMessage.System -> Unit
             }
         }
         flushHistory()
+        flushActiveToolBatch()
         return result
+    }
+
+    private fun nativeReplayParts(
+        assistant: AgentMessage.Assistant,
+        endpoint: EndpointKind,
+    ): List<String>? = when (val replay = assistant.replayState) {
+        is ProviderReplayState.VertexGenerateContent ->
+            replay.partsJson.takeIf { endpoint == EndpointKind.VERTEX_GENERATE_CONTENT }
+        is ProviderReplayState.GeminiGenerateContent ->
+            replay.partsJson.takeIf { endpoint == EndpointKind.GEMINI_GENERATE_CONTENT }
+        else -> null
     }
 
     private fun parseResponseObject(raw: String): JSONObject {
         val trimmed = raw.trim()
         if (trimmed.startsWith("{")) {
-            runCatching {
-                val parsed = Json.parseToJsonElement(trimmed)
-                if (parsed is JsonObject) return JSONObject(parsed.toString())
-            }
+            val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+            if (parsed is JsonObject) return JSONObject(parsed.toString())
         }
         return JSONObject().put("result", raw)
     }
 
-    private fun historyText(message: JSONObject): String = buildString {
-        append('[').append(message.optString("role")).append("] ")
-        append(providerMessageText(message.opt("content")))
-        val calls = message.optJSONArray("tool_calls")
-        if (calls != null) append("\n工具调用记录：").append(calls)
-        if (message.optString("role") == "tool") append("\n调用标识：").append(message.optString("tool_call_id"))
-    }
-
-    private fun userParts(value: Any?): JSONArray {
-        if (value !is JSONArray) {
-            return JSONArray().put(JSONObject().put("text", providerMessageText(value)))
+    private fun userParts(user: AgentMessage.User): JSONArray {
+        if (!user.usesStructuredWireContent) {
+            return JSONArray().put(JSONObject().put("text", user.plainText("\n")))
         }
         val converted = JSONArray()
-        for (index in 0 until value.length()) {
-            val item = value.optJSONObject(index) ?: continue
-            when (item.optString("type")) {
-                "text", "input_text" -> converted.put(JSONObject().put("text", item.optString("text")))
-                "image_url" -> {
-                    val url = item.optJSONObject("image_url")?.optString("url").orEmpty()
-                    converted.put(imagePart(url))
-                }
-                else -> throw IllegalArgumentException(
-                    AppStrings.get(R.string.provider_err_vertex_input_type_unsupported, "Vertex AI Gemini 不支持该输入内容类型。"),
-                )
+        for (part in user.parts) {
+            when (part) {
+                is AgentUserContentPart.Text -> converted.put(JSONObject().put("text", part.text))
+                is AgentUserContentPart.Image -> converted.put(imagePart(part.reference, part.mimeType))
             }
         }
         return converted
@@ -245,14 +310,13 @@ internal object VertexContentHistory {
 
     private fun imagePart(url: String, mimeType: String? = null): JSONObject {
         if (url.startsWith("data:image/", ignoreCase = true)) {
-            val comma = url.indexOf(',')
-            require(comma > 0 && url.substring(0, comma).endsWith(";base64", ignoreCase = true)) {
+            val parsed = requireNotNull(DataUrlImage.parseBase64(url, requireImageMediaType = true)) {
                 AppStrings.get(R.string.provider_err_gemini_image_source, "Gemini 图片输入必须为 Base64 图片或可访问的图片地址。")
             }
             return JSONObject().put(
                 "inlineData",
-                JSONObject().put("mimeType", url.substring(5, comma).substringBefore(';'))
-                    .put("data", url.substring(comma + 1)),
+                JSONObject().put("mimeType", parsed.mimeType)
+                    .put("data", parsed.base64Data),
             )
         }
         require(url.startsWith("https://", true) || url.startsWith("http://", true) || url.startsWith("gs://")) {

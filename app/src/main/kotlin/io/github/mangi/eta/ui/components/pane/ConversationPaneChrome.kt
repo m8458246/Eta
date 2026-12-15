@@ -7,8 +7,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
@@ -37,14 +43,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.LayerOutsets
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -60,33 +68,34 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastRoundToInt
 import io.github.mangi.eta.R
-import io.github.mangi.eta.ui.app.LocalAppearanceSettings
 import io.github.mangi.eta.ui.layout.rememberFloatingBottomBarInsets
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InputField
 import top.yukonga.miuix.kmp.basic.SearchBar
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.Backdrop
-import top.yukonga.miuix.kmp.blur.BlendColorEntry
-import top.yukonga.miuix.kmp.blur.BlurColors
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.ProgressiveBlur
-import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
 import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.glass.glassPanel
+import top.yukonga.miuix.kmp.glass.glassPress
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.basic.SearchCleanup
-import top.yukonga.miuix.kmp.icon.glass.Close
-import top.yukonga.miuix.kmp.icon.glass.NewMessage
-import top.yukonga.miuix.kmp.icon.glass.Search
-import top.yukonga.miuix.kmp.icon.glass.SecurityStatus
-import top.yukonga.miuix.kmp.icon.glass.SettingsFill
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.MoveFile
+import top.yukonga.miuix.kmp.icon.symbol.NewMessage
+import top.yukonga.miuix.kmp.icon.symbol.Search
+import top.yukonga.miuix.kmp.icon.symbol.SearchBoxClear
+import top.yukonga.miuix.kmp.icon.symbol.Security2
+import top.yukonga.miuix.kmp.icon.symbol.Settings
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.material.GlassDefaults
 import top.yukonga.miuix.kmp.material.GlassShadows
 import top.yukonga.miuix.kmp.material.GlassShape
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import io.github.mangi.eta.ui.components.BottomBarBackdrop
 import io.github.mangi.eta.ui.components.StatusWarning
 import io.github.mangi.eta.ui.components.TopBarBackdrop
 import io.github.mangi.eta.ui.components.color
@@ -96,31 +105,28 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
 internal object ConversationPanelMetrics {
-    val PaneHorizontalPadding = 16.dp
+    val PaneHorizontalPadding = 12.dp
     val TopBarHeight = 56.dp
     val BottomDockHeight = 44.dp
     val BottomDockVerticalPadding = 10.dp
     val BottomDockGap = 8.dp
     val DockButtonSize = 44.dp
     val DockIconSize = 20.dp
-    val BrandBadgeSize = 26.dp
-    val BrandIconSize = 16.dp
     val NewChatIconSize = 19.dp
 
-    val WorkbenchCornerRadius = 22.dp
-    val WorkbenchRowMinHeight = 46.dp
-    // MiuixIcons.Glass 视口四周带安全边距，24.dp 渲染对应约 18.dp 光学主体，匹配 15.sp 标题。
-    val WorkbenchIconSize = 24.dp
-    val WorkbenchRowHorizontalPadding = 16.dp
-    val WorkbenchIconGap = 12.dp
+    val ShortcutRowHeight = 48.dp
+    val ShortcutCardCornerRadius = 16.dp
+    // MiuixIcons.Symbol 视口四周带安全边距，22.dp 渲染对应约 17.dp 光学主体，匹配 15.5.sp 标题。
+    val ShortcutIconSize = 22.dp
+    val ShortcutIconGap = 13.dp
 
-    val FirstSectionTopPadding = 22.dp
+    val FirstSectionTopPadding = 18.dp
     val SectionTopPadding = 20.dp
     val SectionBottomPadding = 6.dp
-    val RowMinHeight = 44.dp
-    val RowGap = 3.dp
+    val RowMinHeight = 46.dp
+    val RowGap = 2.dp
     val RowCornerRadius = 14.dp
-    val RowHorizontalPadding = 14.dp
+    val RowHorizontalPadding = 12.dp
     val RowVerticalPadding = 10.dp
     val CharacterAvatarSize = 24.dp
     val CharacterAvatarGap = 10.dp
@@ -131,28 +137,47 @@ internal object ConversationPanelMetrics {
 }
 
 /**
- * 侧栏与外层推移容器共用的背景色。
- *
- * 浅色下保持与设置页一致的温和浅底（surface），使卡片层次分明；
- * 深色下使用抬升表面色（surface 与 surfaceContainer 插值），
- * 确保侧栏与右侧聊天黑底之间边界清晰。
+ * 侧栏与外层推移容器共用的画布底色，直接取当前主题的 `surfaceVariant`，
+ * 在首页 [io.github.mangi.eta.ui.app.HomeChatTheme] 中与聊天主舞台 `surface` 及卡片 `surfaceContainer` 拉开层级。
  */
 @Composable
-internal fun conversationPaneContainerColor(): Color {
+internal fun conversationPaneContainerColor(): Color = MiuixTheme.colorScheme.surfaceVariant
+
+/**
+ * 侧栏内分组卡片与浅色选中态共用的抬升块底色：
+ * 浅色下取 `background`（纯白 / Monet tone 98）浮在柔和浅灰侧栏上，还原 Miuix 灰底白卡观感；
+ * 深色下取 `surfaceContainer`（`#242424` / Monet tone 15），与深灰侧栏拉开清晰层次。
+ */
+@Composable
+internal fun conversationPaneCardColor(): Color {
     val colors = MiuixTheme.colorScheme
-    return if (colors.surface.luminance() > 0.5f) {
-        colors.surface
+    return if (colors.surface.luminance() < 0.5f) {
+        colors.surfaceContainer
     } else {
-        lerp(colors.surface, colors.surfaceContainer, 0.45f)
+        colors.background
     }
 }
 
 @Composable
-internal fun conversationPaneCardColor(): Color = MiuixTheme.colorScheme.surfaceContainer
+internal fun conversationPaneEdgeBorderColor(): Color {
+    val colors = MiuixTheme.colorScheme
+    val isDark = colors.surface.luminance() < 0.5f
+    return colors.dividerLine.copy(alpha = if (isDark) 0.62f else 0.42f)
+}
 
 @Composable
-internal fun conversationPaneEdgeBorderColor(): Color =
-    MiuixTheme.colorScheme.dividerLine.copy(alpha = 0.42f)
+internal fun rememberGlassShadowOutsets(shadow: top.yukonga.miuix.kmp.material.GlassShadow = GlassShadows.Regular): LayerOutsets =
+    remember(shadow) {
+        val reach = (shadow.radius / GlassDefaults.SourceDensity).dp
+        val offsetX = (shadow.offsetX / GlassDefaults.SourceDensity).dp
+        val offsetY = (shadow.offsetY / GlassDefaults.SourceDensity).dp
+        LayerOutsets(
+            left = (reach - offsetX).coerceAtLeast(0.dp),
+            top = (reach - offsetY).coerceAtLeast(0.dp),
+            right = (reach + offsetX).coerceAtLeast(0.dp),
+            bottom = (reach + offsetY).coerceAtLeast(0.dp),
+        )
+    }
 
 @Composable
 internal fun ConversationPaneTopBar(
@@ -160,6 +185,14 @@ internal fun ConversationPaneTopBar(
     backdrop: LayerBackdrop?,
     onNewConversation: () -> Unit,
     modifier: Modifier = Modifier,
+    backdropAlpha: (() -> Float)? = null,
+    selectionMode: Boolean = false,
+    keepBothBarsMounted: Boolean = selectionMode,
+    selectionProgress: () -> Float = { if (selectionMode) 1f else 0f },
+    selectedCount: Int = 0,
+    allSelected: Boolean = false,
+    onCancelSelection: () -> Unit = {},
+    onToggleSelectAll: () -> Unit = {},
 ) {
     val fallbackBandBrush = remember(containerColor) {
         Brush.verticalGradient(
@@ -168,70 +201,186 @@ internal fun ConversationPaneTopBar(
             1.0f to Color.Transparent,
         )
     }
+    val shadowOutsets = rememberGlassShadowOutsets()
+
     TopBarBackdrop(
         progressiveBackdrop = progressiveTopBarBackdrop(backdrop),
         backgroundColor = containerColor,
         fallbackBrush = fallbackBandBrush,
+        backdropAlpha = backdropAlpha,
         modifier = modifier.fillMaxWidth(),
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
+                // 吸收顶栏空白区域的点击，避免穿透误触背后滚动上来的对话项，同时放行侧滑手势。
+                .pointerInput(Unit) { detectTapGestures { } }
+                // 会话侧栏恒居物理左侧，水平方向仅避让左侧缺口与系统栏，避免横屏右侧三键导航在分栏边界制造空白。
                 .windowInsetsPadding(
-                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Left),
                 )
-                .padding(horizontal = ConversationPanelMetrics.PaneHorizontalPadding)
+                .padding(horizontal = ConversationPanelMetrics.PaneHorizontalPadding + 4.dp)
                 .height(ConversationPanelMetrics.TopBarHeight),
-            verticalAlignment = Alignment.CenterVertically,
+            contentAlignment = Alignment.Center,
         ) {
-            PaneBrandHeader(modifier = Modifier.weight(1f))
-            PaneNewChatButton(
-                backdrop = backdrop,
-                onClick = onNewConversation,
-            )
+            if (!selectionMode || keepBothBarsMounted) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(if (selectionMode) Modifier.clearAndSetSemantics {} else Modifier)
+                        .graphicsLayer {
+                            val p = selectionProgress()
+                            val a = (1f - p * 2f).fastCoerceIn(0f, 1f)
+                            alpha = a
+                            val scale = 0.96f + 0.04f * a
+                            scaleX = scale
+                            scaleY = scale
+                            outsets = shadowOutsets
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PaneBrandHeader(modifier = Modifier.weight(1f))
+                    PaneNewChatButton(
+                        backdrop = backdrop,
+                        onClick = { if (!selectionMode) onNewConversation() },
+                    )
+                }
+            }
+            if (selectionMode || keepBothBarsMounted) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(if (!selectionMode) Modifier.clearAndSetSemantics {} else Modifier)
+                        .graphicsLayer {
+                            val p = selectionProgress()
+                            val a = ((p - 0.3f) / 0.7f).fastCoerceIn(0f, 1f)
+                            alpha = a
+                            val scale = 0.96f + 0.04f * a
+                            scaleX = scale
+                            scaleY = scale
+                            outsets = shadowOutsets
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PaneSelectionTopBarContent(
+                        selectedCount = selectedCount,
+                        allSelected = allSelected,
+                        backdrop = backdrop,
+                        onCancel = { if (selectionMode) onCancelSelection() },
+                        onToggleSelectAll = { if (selectionMode) onToggleSelectAll() },
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
 private fun PaneBrandHeader(modifier: Modifier = Modifier) {
-    val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
-    val accent = MiuixTheme.colorScheme.primary
-    val badgeBrush = remember(accent, dark) {
-        Brush.linearGradient(
-            colors = listOf(
-                accent,
-                lerp(accent, if (dark) Color.White else Color.Black, 0.12f),
-            ),
-        )
-    }
-
     Row(
-        modifier = modifier,
+        modifier = modifier.padding(start = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
-            modifier = Modifier
-                .size(ConversationPanelMetrics.BrandBadgeSize)
-                .clip(CircleShape)
-                .background(badgeBrush, CircleShape),
+            modifier = Modifier.size(28.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = ConversationPaneIcons.BrandEta,
+            Image(
+                painter = painterResource(R.drawable.ic_splash_mascot),
                 contentDescription = null,
-                modifier = Modifier.size(ConversationPanelMetrics.BrandIconSize),
-                tint = Color.White,
+                modifier = Modifier.requiredSize(48.dp),
             )
         }
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(8.dp))
         Text(
             text = stringResource(R.string.app_name),
-            style = MiuixTheme.textStyles.title3,
+            style = MiuixTheme.textStyles.title2.copy(letterSpacing = (-0.3).sp),
             fontWeight = FontWeight.SemiBold,
             color = MiuixTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.PaneSelectionTopBarContent(
+    selectedCount: Int,
+    allSelected: Boolean,
+    backdrop: Backdrop?,
+    onCancel: () -> Unit,
+    onToggleSelectAll: () -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    val isDark = colors.surface.luminance() < 0.5f
+    val activeBackdrop = if (isRuntimeShaderSupported()) backdrop else null
+    val fallbackBg = GlassTopAppBarDefaults.buttonFill()
+    val toggleShape = remember { GlassShape(GlassTopAppBarDefaults.ButtonSize / 2) }
+    val toggleInteraction = remember { MutableInteractionSource() }
+    val cancelLabel = stringResource(R.string.action_cancel)
+    val toggleLabel = stringResource(
+        if (allSelected) R.string.conversation_deselect_all else R.string.conversation_select_all,
+    )
+    val titleText = if (selectedCount > 0) {
+        pluralStringResource(R.plurals.conversation_selected_count, selectedCount, selectedCount)
+    } else {
+        stringResource(R.string.conversation_select_title)
+    }
+
+    GlassIconButton(
+        onClick = onCancel,
+        backdrop = backdrop,
+        size = GlassTopAppBarDefaults.ButtonSize,
+    ) {
+        Icon(
+            painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1),
+            contentDescription = cancelLabel,
+            modifier = Modifier.size(22.dp),
+            tint = colors.onSurface,
+        )
+    }
+    Spacer(Modifier.width(12.dp))
+    Text(
+        text = titleText,
+        style = MiuixTheme.textStyles.title3,
+        fontWeight = FontWeight.SemiBold,
+        color = colors.onSurface,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.weight(1f),
+    )
+    Box(
+        modifier = Modifier
+            .height(GlassTopAppBarDefaults.ButtonSize)
+            .glassPress(toggleInteraction)
+            .glassPanel(
+                backdrop = activeBackdrop,
+                shape = toggleShape,
+                style = GlassDefaults.style(isDark),
+                material = GlassTopAppBarDefaults.buttonMaterial(),
+                stroke = GlassTopAppBarDefaults.buttonStroke(),
+                shadow = GlassShadows.Regular,
+                shading = false,
+                fallback = Modifier
+                    .clip(CircleShape)
+                    .background(fallbackBg),
+            )
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = toggleInteraction,
+                indication = null,
+                role = Role.Button,
+                onClick = onToggleSelectAll,
+            )
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = toggleLabel,
+            style = MiuixTheme.textStyles.body2,
+            fontWeight = FontWeight.Medium,
+            color = if (allSelected) colors.onSurface else colors.primary,
+            maxLines = 1,
         )
     }
 }
@@ -249,7 +398,7 @@ private fun PaneNewChatButton(
         size = GlassTopAppBarDefaults.ButtonSize,
     ) {
         Icon(
-            imageVector = MiuixIcons.Glass.NewMessage,
+            painter = rememberSymbolPainter(MiuixIcons.Symbol.NewMessage),
             contentDescription = description,
             modifier = Modifier.size(28.dp),
             tint = colors.onSurface,
@@ -268,44 +417,29 @@ internal fun ConversationPaneBottomDock(
     onOpenPermissions: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    backdropAlpha: (() -> Float)? = null,
+    selectionMode: Boolean = false,
+    keepBothBarsMounted: Boolean = selectionMode,
+    selectionProgress: () -> Float = { if (selectionMode) 1f else 0f },
+    selectedCount: Int = 0,
+    onBatchMove: () -> Unit = {},
+    onBatchDelete: () -> Unit = {},
 ) {
     // 仅在侧边栏实际展开且当前窗口持有焦点时避让 IME，防止弹窗或主聊天页键盘触发侧栏重排。
-    val applyIme = isRevealed && LocalWindowInfo.current.isWindowFocused
+    val applyIme = isRevealed && !selectionMode && LocalWindowInfo.current.isWindowFocused
     val safeDockInsets = rememberFloatingBottomBarInsets(
-        baseInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
+        baseInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Left),
         fixedBottomPadding = ConversationPanelMetrics.BottomDockVerticalPadding,
     )
     val dockInsets = if (applyIme) safeDockInsets.union(WindowInsets.ime) else safeDockInsets
 
-    val progressiveBlurEnabled = LocalAppearanceSettings.current.progressiveBlurEnabled
     val activeBackdrop = if (isRuntimeShaderSupported()) backdrop else null
-    val progressiveBackdrop = if (progressiveBlurEnabled) activeBackdrop else null
-
-    val bottomScrimBrush = remember(containerColor) {
+    val fallbackBandBrush = remember(containerColor) {
         Brush.verticalGradient(
             0.0f to Color.Transparent,
-            0.25f to containerColor.copy(alpha = 0.72f),
-            0.55f to containerColor.copy(alpha = 0.94f),
+            0.2f to containerColor.copy(alpha = 0.94f),
             1.0f to containerColor,
         )
-    }
-
-    val backdropModifier = if (progressiveBackdrop != null) {
-        Modifier
-            .progressiveTextureBlur(
-                backdrop = progressiveBackdrop,
-                shape = RectangleShape,
-                gradient = ProgressiveBlur.Bottom.copy(curve = 1.6f),
-                blurRadius = 56f,
-                colors = BlurColors(
-                    blendColors = listOf(
-                        BlendColorEntry(containerColor.copy(alpha = 0.36f)),
-                    ),
-                ),
-            )
-            .background(bottomScrimBrush)
-    } else {
-        Modifier.background(bottomScrimBrush)
     }
 
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
@@ -323,9 +457,9 @@ internal fun ConversationPaneBottomDock(
             }
         }
     }
-    // 侧栏收起时同步退出搜索态，确保不会在后台残留焦点或抢占返回键。
-    LaunchedEffect(isRevealed) {
-        if (!isRevealed && searchExpanded) {
+    // 侧栏收起或进入多选时同步退出搜索态，确保不会在后台残留焦点或抢占返回键。
+    LaunchedEffect(isRevealed, selectionMode) {
+        if ((!isRevealed || selectionMode) && searchExpanded) {
             searchExpanded = false
             focusManager.clearFocus()
             keyboard?.hide()
@@ -348,17 +482,21 @@ internal fun ConversationPaneBottomDock(
         label = "PaneDockButtonsProgress",
     )
 
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .then(backdropModifier),
+    BottomBarBackdrop(
+        progressiveBackdrop = progressiveTopBarBackdrop(backdrop),
+        backgroundColor = containerColor,
+        fallbackBrush = fallbackBandBrush,
+        backdropAlpha = backdropAlpha,
+        modifier = modifier.fillMaxWidth(),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                // 吸收底栏及按钮间隙的点击事件，杜绝点偏按钮时穿透误触背后的对话项，同时放行侧滑手势。
+                .pointerInput(Unit) { detectTapGestures { } }
                 .windowInsetsPadding(dockInsets)
                 .padding(
-                    top = ConversationPanelMetrics.BottomDockVerticalPadding + 10.dp,
+                    top = ConversationPanelMetrics.BottomDockVerticalPadding,
                     bottom = ConversationPanelMetrics.BottomDockVerticalPadding,
                 ),
         ) {
@@ -366,10 +504,31 @@ internal fun ConversationPaneBottomDock(
             val isDark = colors.surface.luminance() < 0.5f
             val pillShape = remember { GlassShape(ConversationPanelMetrics.BottomDockHeight / 2) }
             val fallbackBg = GlassTopAppBarDefaults.buttonFill()
-            CoordinatedDockSearchLayout(
+            val shadowOutsets = rememberGlassShadowOutsets()
+
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (!selectionMode || keepBothBarsMounted) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (selectionMode) Modifier.clearAndSetSemantics {} else Modifier)
+                            .graphicsLayer {
+                                val p = selectionProgress()
+                                val a = (1f - p * 2f).fastCoerceIn(0f, 1f)
+                                alpha = a
+                                val scale = 0.96f + 0.04f * a
+                                scaleX = scale
+                                scaleY = scale
+                                outsets = shadowOutsets
+                            },
+                    ) {
+                        CoordinatedDockSearchLayout(
                 searchExpanded = searchExpanded,
                 buttonsProgress = { buttonsProgress },
-                horizontalMargin = ConversationPanelMetrics.PaneHorizontalPadding,
+                horizontalMargin = ConversationPanelMetrics.PaneHorizontalPadding + 4.dp,
                 buttonGap = ConversationPanelMetrics.BottomDockGap,
                 searchBar = {
                     SearchBar(
@@ -406,7 +565,7 @@ internal fun ConversationPaneBottomDock(
                                     ),
                                 leadingIcon = {
                                     Icon(
-                                        imageVector = MiuixIcons.Glass.Search,
+                                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Search),
                                         contentDescription = null,
                                         modifier = Modifier
                                             .padding(start = 14.dp, end = 8.dp)
@@ -430,7 +589,7 @@ internal fun ConversationPaneBottomDock(
                                             contentAlignment = Alignment.Center,
                                         ) {
                                             Icon(
-                                                imageVector = MiuixIcons.Basic.SearchCleanup,
+                                                painter = rememberSymbolPainter(MiuixIcons.Symbol.SearchBoxClear),
                                                 contentDescription = null,
                                                 modifier = Modifier.size(18.dp),
                                                 tint = colors.onSurfaceVariantActions,
@@ -454,7 +613,7 @@ internal fun ConversationPaneBottomDock(
                                     size = ConversationPanelMetrics.DockButtonSize,
                                 ) {
                                     Icon(
-                                        imageVector = MiuixIcons.Glass.Close,
+                                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1),
                                         contentDescription = cancelText,
                                         modifier = Modifier.size(24.dp),
                                         tint = colors.onSurface,
@@ -467,7 +626,7 @@ internal fun ConversationPaneBottomDock(
                 },
                 trailingButtons = {
                     PaneDockActionButtons(
-                        enabled = !searchExpanded,
+                        enabled = !searchExpanded && !selectionMode,
                         hasPermissionAttention = hasPermissionAttention,
                         permissionsDesc = permissionsDesc,
                         settingsDesc = settingsDesc,
@@ -476,6 +635,167 @@ internal fun ConversationPaneBottomDock(
                         onOpenSettings = onOpenSettings,
                     )
                 },
+            )
+                    }
+                }
+                if (selectionMode || keepBothBarsMounted) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (!selectionMode) Modifier.clearAndSetSemantics {} else Modifier)
+                            .graphicsLayer {
+                                val p = selectionProgress()
+                                val a = ((p - 0.3f) / 0.7f).fastCoerceIn(0f, 1f)
+                                alpha = a
+                                val scale = 0.96f + 0.04f * a
+                                scaleX = scale
+                                scaleY = scale
+                                outsets = shadowOutsets
+                            },
+                    ) {
+                        PaneSelectionBottomBar(
+                            selectedCount = selectedCount,
+                            backdrop = activeBackdrop,
+                            pillShape = pillShape,
+                            fallbackBg = fallbackBg,
+                            isDark = isDark,
+                            onBatchMove = { if (selectionMode) onBatchMove() },
+                            onBatchDelete = { if (selectionMode) onBatchDelete() },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PaneSelectionBottomBar(
+    selectedCount: Int,
+    backdrop: Backdrop?,
+    pillShape: GlassShape,
+    fallbackBg: Color,
+    isDark: Boolean,
+    onBatchMove: () -> Unit,
+    onBatchDelete: () -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    val enabled = selectedCount > 0
+    val moveInteraction = remember { MutableInteractionSource() }
+    val deleteInteraction = remember { MutableInteractionSource() }
+    val moveContentColor = if (enabled) colors.onSurface else colors.disabledOnSurface
+    val deleteContentColor = if (enabled) colors.error else colors.disabledOnSurface
+    val deleteOverlay = if (enabled) {
+        colors.error.copy(alpha = if (isDark) 0.16f else 0.08f)
+    } else {
+        Color.Transparent
+    }
+    val deleteBorder = if (enabled) {
+        colors.error.copy(alpha = if (isDark) 0.30f else 0.18f)
+    } else {
+        Color.Transparent
+    }
+    val moveLabel = stringResource(R.string.project_move_batch_action)
+    val deleteLabel = if (selectedCount > 0) {
+        pluralStringResource(R.plurals.conversation_batch_delete_action, selectedCount, selectedCount)
+    } else {
+        stringResource(R.string.action_delete)
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ConversationPanelMetrics.PaneHorizontalPadding + 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .height(ConversationPanelMetrics.BottomDockHeight)
+                .glassPress(moveInteraction, enabled = enabled)
+                .glassPanel(
+                    backdrop = backdrop,
+                    shape = pillShape,
+                    style = GlassDefaults.style(isDark),
+                    material = GlassTopAppBarDefaults.buttonMaterial(),
+                    stroke = GlassTopAppBarDefaults.buttonStroke(),
+                    shadow = GlassShadows.Regular,
+                    shading = false,
+                    fallback = Modifier
+                        .clip(CircleShape)
+                        .background(fallbackBg),
+                )
+                .clip(CircleShape)
+                .clickable(
+                    interactionSource = moveInteraction,
+                    indication = null,
+                    enabled = enabled,
+                    role = Role.Button,
+                    onClick = onBatchMove,
+                ),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painter = rememberSymbolPainter(MiuixIcons.Symbol.MoveFile),
+                contentDescription = null,
+                modifier = Modifier.size(19.dp),
+                tint = moveContentColor,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = moveLabel,
+                style = MiuixTheme.textStyles.body1.copy(fontSize = 15.sp),
+                fontWeight = FontWeight.SemiBold,
+                color = moveContentColor,
+                maxLines = 1,
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .height(ConversationPanelMetrics.BottomDockHeight)
+                .glassPress(deleteInteraction, enabled = enabled)
+                .glassPanel(
+                    backdrop = backdrop,
+                    shape = pillShape,
+                    style = GlassDefaults.style(isDark),
+                    material = GlassTopAppBarDefaults.buttonMaterial(),
+                    stroke = GlassTopAppBarDefaults.buttonStroke(),
+                    shadow = GlassShadows.Regular,
+                    shading = false,
+                    fallback = Modifier
+                        .clip(CircleShape)
+                        .background(fallbackBg),
+                )
+                .clip(CircleShape)
+                .background(deleteOverlay)
+                .border(width = 0.5.dp, color = deleteBorder, shape = CircleShape)
+                .clickable(
+                    interactionSource = deleteInteraction,
+                    indication = null,
+                    enabled = enabled,
+                    role = Role.Button,
+                    onClick = onBatchDelete,
+                ),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painter = rememberSymbolPainter(MiuixIcons.Symbol.Delete),
+                contentDescription = null,
+                modifier = Modifier.size(19.dp),
+                tint = deleteContentColor,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = deleteLabel,
+                style = MiuixTheme.textStyles.body1.copy(fontSize = 15.sp),
+                fontWeight = FontWeight.SemiBold,
+                color = deleteContentColor,
+                maxLines = 1,
             )
         }
     }
@@ -564,7 +884,7 @@ private fun PaneDockActionButtons(
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         PaneDockCircleButton(
-            icon = MiuixIcons.Glass.SecurityStatus,
+            icon = MiuixIcons.Symbol.Security2,
             contentDescription = permissionsDesc,
             showBadge = hasPermissionAttention,
             enabled = enabled,
@@ -573,7 +893,7 @@ private fun PaneDockActionButtons(
         )
         Spacer(Modifier.width(ConversationPanelMetrics.BottomDockGap))
         PaneDockCircleButton(
-            icon = MiuixIcons.Glass.SettingsFill,
+            icon = MiuixIcons.Symbol.Settings,
             contentDescription = settingsDesc,
             showBadge = false,
             enabled = enabled,
@@ -585,7 +905,7 @@ private fun PaneDockActionButtons(
 
 @Composable
 private fun PaneDockCircleButton(
-    icon: ImageVector,
+    icon: VariableSymbol,
     contentDescription: String,
     showBadge: Boolean,
     enabled: Boolean,
@@ -604,7 +924,7 @@ private fun PaneDockCircleButton(
             modifier = Modifier.fillMaxSize(),
         ) {
             Icon(
-                imageVector = icon,
+                painter = rememberSymbolPainter(icon),
                 contentDescription = contentDescription,
                 modifier = Modifier.size(28.dp),
                 tint = iconTint,
