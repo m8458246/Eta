@@ -4,14 +4,18 @@ import io.github.mangi.eta.agent.runtime.ipc.AgentEvent
 import io.github.mangi.eta.agent.runtime.AgentTokenUsage
 import io.github.mangi.eta.ui.model.AgentChatMessageUi
 import io.github.mangi.eta.ui.model.AgentMessageUi
+import io.github.mangi.eta.ui.model.CompactionOutcome
+import io.github.mangi.eta.ui.model.LiveTurnUsageUi
 import io.github.mangi.eta.ui.model.SystemNoticeCode
 import io.github.mangi.eta.ui.model.SystemNoticeMessageUi
 import io.github.mangi.eta.ui.model.ThinkingMessageUi
+import io.github.mangi.eta.ui.model.TokenUsageUi
 import io.github.mangi.eta.ui.model.ToolActivityMessageUi
 import io.github.mangi.eta.ui.model.ToolActivityStatusUi
 import io.github.mangi.eta.ui.model.UserMessageUi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -580,20 +584,23 @@ class AgentRunMessageProjectorTest {
         )
         assertEquals(base + completed, success)
 
-        // 失败结果把同一条标记改写为失败原因。
+        // 失败结果把同一条标记改写为明确失败态，并清除残留的成功载荷。
         val failed = AgentRunMessageProjector.mergeCompactionResultNotice(
-            runId, base + completed, ok = false, detail = "上下文压缩失败",
+            runId, base + completed, ok = false, detail = "模型生成摘要时输出被截断，原始上下文已保留。",
         )
-        assertEquals("上下文压缩失败", failed.filterIsInstance<SystemNoticeMessageUi>().single().detail)
+        val failedNotice = failed.filterIsInstance<SystemNoticeMessageUi>().single()
+        assertEquals("模型生成摘要时输出被截断，原始上下文已保留。", failedNotice.detail)
+        assertEquals(CompactionOutcome.Failed, failedNotice.compactionOutcome)
+        assertNull(failedNotice.contextTokens)
+        assertEquals("", failedNotice.archiveId)
 
         // 事件标记缺失时（如断连恢复路径）才补一条结果标记。
         val appended = AgentRunMessageProjector.mergeCompactionResultNotice(
             runId, base, ok = true, detail = "上下文压缩完成",
         )
-        assertEquals(
-            "assistant-$runId-compaction-result",
-            appended.filterIsInstance<SystemNoticeMessageUi>().single().id,
-        )
+        val appendedNotice = appended.filterIsInstance<SystemNoticeMessageUi>().single()
+        assertEquals("assistant-$runId-compaction-result", appendedNotice.id)
+        assertEquals(CompactionOutcome.Succeeded, appendedNotice.compactionOutcome)
 
         // 仍在进行中的标记被结果收尾，不停留在运行态。
         val finalized = AgentRunMessageProjector.mergeCompactionResultNotice(
@@ -602,13 +609,64 @@ class AgentRunMessageProjectorTest {
         val finishedNotice = finalized.filterIsInstance<SystemNoticeMessageUi>().single()
         assertEquals("上下文压缩完成", finishedNotice.detail)
         assertFalse(finishedNotice.running)
+        assertEquals(CompactionOutcome.Succeeded, finishedNotice.compactionOutcome)
 
         // finishContextCompaction 只收尾仍在运行的标记，已完成标记保持 token 信息。
         val interrupted = projector.finishContextCompaction(runId, base + started, "上下文压缩已中断")
         val interruptedNotice = interrupted.filterIsInstance<SystemNoticeMessageUi>().single()
         assertEquals("上下文压缩已中断", interruptedNotice.detail)
         assertFalse(interruptedNotice.running)
+        assertEquals(CompactionOutcome.Failed, interruptedNotice.compactionOutcome)
         assertEquals(base + completed, projector.finishContextCompaction(runId, base + completed, "上下文压缩已中断"))
+    }
+
+    @Test
+    fun compactionEventsOnlyInvalidateLiveContextTokensOnSuccess() {
+        val projector = AgentRunMessageProjector(nowElapsedRealtime = { 1_000L })
+        val runId = "run-live-compact"
+        val initialLive = LiveTurnUsageUi(usage = TokenUsageUi(contextTokens = 180_000, inputTokens = 175_000))
+
+        val started = projector.projectEvent(
+            runId = runId,
+            event = AgentEvent.ContextCompaction("op-1", AgentEvent.ContextCompaction.PHASE_STARTED, tokensBefore = 180_000),
+            messages = emptyList(),
+            liveTurnUsage = initialLive,
+        )
+        assertEquals(false, started.liveTurnUsage?.contextClearedByCompaction)
+        assertNull((started.messages.single() as SystemNoticeMessageUi).compactionOutcome)
+
+        val failed = projector.projectEvent(
+            runId = runId,
+            event = AgentEvent.ContextCompaction(
+                operationId = "op-1",
+                phase = AgentEvent.ContextCompaction.PHASE_FAILED,
+                tokensBefore = 180_000,
+                reasonCode = "CONTEXT_SUMMARY_TRUNCATED",
+                errorDetail = "模型生成摘要时输出被截断，原始上下文已保留。",
+            ),
+            messages = started.messages,
+            liveTurnUsage = started.liveTurnUsage,
+        )
+        assertEquals(false, failed.liveTurnUsage?.contextClearedByCompaction)
+        val failedNotice = failed.messages.single() as SystemNoticeMessageUi
+        assertEquals(CompactionOutcome.Failed, failedNotice.compactionOutcome)
+        assertEquals("模型生成摘要时输出被截断，原始上下文已保留。", failedNotice.detail)
+
+        val completed = projector.projectEvent(
+            runId = runId,
+            event = AgentEvent.ContextCompaction(
+                operationId = "op-2",
+                phase = AgentEvent.ContextCompaction.PHASE_COMPLETED,
+                tokensBefore = 180_000,
+                archiveId = "fold-1",
+                summaryText = "摘要正文",
+                coveredUserTurns = 5,
+            ),
+            messages = failed.messages,
+            liveTurnUsage = failed.liveTurnUsage,
+        )
+        assertEquals(true, completed.liveTurnUsage?.contextClearedByCompaction)
+        assertEquals(CompactionOutcome.Succeeded, (completed.messages.last() as SystemNoticeMessageUi).compactionOutcome)
     }
 
     @Test
@@ -833,5 +891,133 @@ class AgentRunMessageProjectorTest {
         )
         assertEquals(completed, (finishedValid.last() as ToolActivityMessageUi).command)
         assertSame(finishedValid, projector.applyEvent(runId, progressEvent, finishedValid))
+    }
+
+    @Test
+    fun projectEventTracksLiveUsageAcrossToolStepsAndClearsStaleBubbleUsage() {
+        val projector = AgentRunMessageProjector { 1_000L }
+        val runId = "run-live"
+        var messages: List<io.github.mangi.eta.ui.model.AgentChatMessageUi> = listOf(UserMessageUi("u1", "查一下"))
+        var live: io.github.mangi.eta.ui.model.LiveTurnUsageUi? = null
+
+        // 第 1 步纯调工具无正文：UsageReceived 直接进入 liveTurnUsage。
+        val step1Usage = AgentTokenUsage(contextTokens = 2_000, inputTokens = 1_800, outputTokens = 200, stepCount = 1, llmMs = 1_200L)
+        val p1 = projector.projectEvent(runId, AgentEvent.UsageReceived(1, step1Usage), messages, live)
+        assertSame(messages, p1.messages)
+        assertEquals(2_000, p1.liveTurnUsage?.usage?.contextTokens)
+        assertEquals(1, p1.liveTurnUsage?.usage?.stepCount)
+        messages = p1.messages
+        live = p1.liveTurnUsage
+
+        // 第 2 步有正文气泡：挂到第 2 步气泡上并清空 liveTurnUsage。
+        messages = projector.appendTextDelta(runId, 2, 0, "正在核对…", messages)
+        messages = projector.finalizeTextBlock(runId, 2, 0, null, messages)
+        val step2Usage = AgentTokenUsage(contextTokens = 4_000, inputTokens = 5_000, outputTokens = 500, stepCount = 2, llmMs = 2_400L)
+        val p2 = projector.projectEvent(runId, AgentEvent.UsageReceived(2, step2Usage), messages, live)
+        assertNull(p2.liveTurnUsage)
+        assertEquals(5_000, p2.messages.filterIsInstance<AgentMessageUi>().single().usage?.inputTokens)
+        messages = p2.messages
+        live = p2.liveTurnUsage
+
+        // 第 3 步再次纯调工具：清除第 2 步气泡上的过期 usage，最新累计进入 liveTurnUsage，避免重复计费。
+        val step3Usage = AgentTokenUsage(contextTokens = 6_000, inputTokens = 10_000, outputTokens = 900, stepCount = 3, llmMs = 3_600L, toolMs = 800L)
+        val p3 = projector.projectEvent(runId, AgentEvent.UsageReceived(3, step3Usage), messages, live)
+        assertNull(p3.messages.filterIsInstance<AgentMessageUi>().single().usage)
+        assertEquals(10_000, p3.liveTurnUsage?.usage?.inputTokens)
+        assertEquals(800L, p3.liveTurnUsage?.usage?.toolMs)
+        messages = p3.messages
+        live = p3.liveTurnUsage
+
+        // 最终因停止结束：pendingUsage 落盘到终态提示，且全段仅一份 usage。
+        val stopped = AgentRunMessageProjector.applyResult(
+            runId = runId,
+            messages = messages,
+            content = "",
+            notice = SystemNoticeCode.Stopped,
+            pendingUsage = live?.usage,
+        )
+        val terminalNotice = stopped.filterIsInstance<SystemNoticeMessageUi>().single()
+        assertEquals(SystemNoticeCode.Stopped, terminalNotice.code)
+        assertEquals(10_000, terminalNotice.usage?.inputTokens)
+        assertEquals(3, terminalNotice.usage?.stepCount)
+        assertTrue(stopped.filterIsInstance<AgentMessageUi>().all { it.usage == null })
+    }
+
+    @Test
+    fun projectEventDoesNotDoubleCountUsageAcrossModelRetry() {
+        val projector = AgentRunMessageProjector { 1_000L }
+        val runId = "run-retry"
+        var messages: List<io.github.mangi.eta.ui.model.AgentChatMessageUi> = listOf(UserMessageUi("u1", "开始"))
+        var live: io.github.mangi.eta.ui.model.LiveTurnUsageUi? = null
+
+        messages = projector.appendTextDelta(runId, 1, 0, "第一步说明", messages)
+        messages = projector.finalizeTextBlock(runId, 1, 0, null, messages)
+        val p1 = projector.projectEvent(
+            runId,
+            AgentEvent.UsageReceived(1, AgentTokenUsage(contextTokens = 10_000, inputTokens = 10_000, outputTokens = 100, stepCount = 1)),
+            messages,
+            live,
+        )
+        messages = p1.messages
+        live = p1.liveTurnUsage
+
+        val pRetry = projector.projectEvent(
+            runId,
+            AgentEvent.ModelRetryScheduled(2, 1, 3, 2_000, "MODEL_TIMEOUT"),
+            messages,
+            live,
+        )
+        messages = pRetry.messages
+        live = pRetry.liveTurnUsage
+
+        messages = projector.appendTextDelta(runId, 3, 0, "重试后的最终答案", messages)
+        messages = projector.finalizeTextBlock(runId, 3, 0, null, messages)
+        val p3 = projector.projectEvent(
+            runId,
+            AgentEvent.UsageReceived(3, AgentTokenUsage(contextTokens = 15_000, inputTokens = 25_000, outputTokens = 300, stepCount = 2)),
+            messages,
+            live,
+        )
+        val withUsage = p3.messages.filterIsInstance<AgentMessageUi>().filter { it.usage != null }
+        assertEquals(1, withUsage.size)
+        assertEquals("重试后的最终答案", withUsage.single().content)
+        assertEquals(25_000, withUsage.single().usage?.inputTokens)
+    }
+
+    @Test
+    fun settleBeforeSupplementSettlesOrCarriesLiveUsageCleanly() {
+        val projector = AgentRunMessageProjector { 1_000L }
+        val runId = "run-steer"
+
+        // 纯工具段被 Steering 插话时结转到后续，兼容旧 Runtime 重置计数器。
+        val toolOnlyMessages: List<io.github.mangi.eta.ui.model.AgentChatMessageUi> = listOf(UserMessageUi("u1", "第一句"))
+        val carried = projector.settleBeforeSupplement(
+            runId = runId,
+            messages = toolOnlyMessages,
+            liveTurnUsage = io.github.mangi.eta.ui.model.LiveTurnUsageUi(
+                usage = io.github.mangi.eta.ui.model.TokenUsageUi(inputTokens = 10_000, outputTokens = 500, stepCount = 3, llmMs = 3_000L),
+            ),
+        )
+        assertTrue(carried.liveTurnUsage?.carriedAcrossSupplement == true)
+        val afterSupplement = carried.messages + UserMessageUi("user-$runId-supplement-0", "改下方向")
+        val legacyResetNext = projector.projectEvent(
+            runId = runId,
+            event = AgentEvent.UsageReceived(4, AgentTokenUsage(contextTokens = 12_000, inputTokens = 12_000, outputTokens = 200, stepCount = 1, llmMs = 1_000L)),
+            messages = afterSupplement,
+            liveTurnUsage = carried.liveTurnUsage,
+        )
+        assertEquals(22_000, legacyResetNext.liveTurnUsage?.usage?.inputTokens)
+        assertEquals(4, legacyResetNext.liveTurnUsage?.usage?.stepCount)
+        assertEquals(4_000L, legacyResetNext.liveTurnUsage?.usage?.llmMs)
+
+        // 若新版 Runtime 未重置（步数继续递增），则直接采用新累计不重复叠加。
+        val continuousNext = projector.projectEvent(
+            runId = runId,
+            event = AgentEvent.UsageReceived(4, AgentTokenUsage(contextTokens = 12_000, inputTokens = 22_000, outputTokens = 700, stepCount = 4, llmMs = 4_000L)),
+            messages = afterSupplement,
+            liveTurnUsage = carried.liveTurnUsage,
+        )
+        assertEquals(22_000, continuousNext.liveTurnUsage?.usage?.inputTokens)
+        assertEquals(4, continuousNext.liveTurnUsage?.usage?.stepCount)
     }
 }

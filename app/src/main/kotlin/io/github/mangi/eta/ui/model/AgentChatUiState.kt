@@ -38,6 +38,10 @@ internal data class AgentChatUiState(
     /** 当前展示窗口首条消息的持久化 sort_index，保存只更新这一位置之后的后缀。 */
     val messageStartIndex: Int = 0,
     val hasEarlierMessages: Boolean = false,
+    /** 当前窗口之前（sort_index < messageStartIndex）已持久化消息的全量统计前缀。 */
+    val earlierStatsPrefix: SessionStatsPrefixState = SessionStatsPrefixState.Empty,
+    /** 活跃 run 当前段尚未落盘到消息气泡的在途累计统计。 */
+    val liveTurnUsage: LiveTurnUsageUi? = null,
     val conversationCharacterId: String? = null,
     val conversationCharacterName: String? = null,
     val conversationCharacterAvatarPath: String? = null,
@@ -94,6 +98,18 @@ enum class SystemNoticeCode(val wireValue: String) {
     }
 }
 
+/** 上下文压缩的持久化终态；与运行期 [SystemNoticeMessageUi.running] 正交。 */
+enum class CompactionOutcome(val wireValue: String) {
+    Succeeded("succeeded"),
+    Failed("failed");
+
+    companion object {
+        fun fromWireValue(value: String?): CompactionOutcome? = entries.firstOrNull {
+            it.wireValue == value
+        }
+    }
+}
+
 /** Eta 自己生成的消息只保存稳定状态码，展示时再按当前语言解析。 */
 @Immutable
 data class SystemNoticeMessageUi(
@@ -108,6 +124,7 @@ data class SystemNoticeMessageUi(
     val tokensBefore: Int? = null,
     val summaryText: String? = null,
     val coveredUserTurns: Int? = null,
+    val compactionOutcome: CompactionOutcome? = null,
 ) : AgentChatMessageUi
 
 @Immutable

@@ -9,6 +9,7 @@ import io.github.mangi.eta.agent.model.provider.AgentModelClient
 import io.github.mangi.eta.agent.model.provider.AgentModelFailure
 import io.github.mangi.eta.agent.model.provider.AgentProviderClient
 import io.github.mangi.eta.agent.model.provider.AuthorizedProviderHttp
+import io.github.mangi.eta.agent.model.provider.CustomBodyFilter
 import io.github.mangi.eta.agent.model.provider.EndpointKind
 import io.github.mangi.eta.agent.model.provider.OpenAiChatCacheControlFormat
 import io.github.mangi.eta.agent.model.provider.OpenAiChatProtocolCompat
@@ -135,14 +136,17 @@ internal object OpenAiChatCompletionsProvider : AgentProviderClient {
             supportsImages = config.supportsImageInput,
             compat = compat,
         )
-        val wireTools = tools.toOpenAiJsonArray()
+        val wireTools = tools.toOpenAiJsonArray(OpenAiToolSchema::normalize)
         if (compat.cacheControlFormat == OpenAiChatCacheControlFormat.ANTHROPIC) {
-            applyAnthropicCacheControl(wireMessages, wireTools)
+            val skipTrailingCompactionPrompt = purpose == ProviderRequestPurpose.COMPACTION &&
+                (messages.lastOrNull() as? AgentMessage.User)?.origin ==
+                io.github.mangi.eta.agent.model.AgentUserTurnOrigin.COMPACTION_PROMPT
+            applyAnthropicCacheControl(wireMessages, wireTools, skipTrailingCompactionPrompt)
         }
         if (purpose == ProviderRequestPurpose.COMPACTION) {
             return JSONObject().also { request ->
                 mergeExtraBody(request, config.extraBodyJson)
-                RequestBodyMerge.mergeCustomBody(request, config.customBody)
+                RequestBodyMerge.mergeCustomBody(request, CustomBodyFilter.sanitize(config.customBody))
                 COMPACTION_FORBIDDEN_FIELDS.forEach(request::remove)
                 request.put("model", config.model)
                 request.put("stream", true)
@@ -157,6 +161,7 @@ internal object OpenAiChatCompletionsProvider : AgentProviderClient {
                 if (compat.supportsStreamUsageOptions) {
                     request.put("stream_options", JSONObject().put("include_usage", true))
                 }
+                applyDefaultMaxTokens(request, config, compat, wireMessages, wireTools)
                 ProviderReasoning.applyOpenAiCompatibleRequest(request, config)
                 sanitizeTemperature(request, compat)
             }
@@ -172,10 +177,29 @@ internal object OpenAiChatCompletionsProvider : AgentProviderClient {
                     request.put("stream_options", JSONObject().put("include_usage", true))
                 }
                 mergeExtraBody(request, config.extraBodyJson)
-                RequestBodyMerge.mergeCustomBody(request, config.customBody)
+                RequestBodyMerge.mergeCustomBody(request, CustomBodyFilter.sanitize(config.customBody))
+                applyDefaultMaxTokens(request, config, compat, wireMessages, wireTools)
                 ProviderReasoning.applyOpenAiCompatibleRequest(request, config)
                 sanitizeTemperature(request, compat)
             }
+    }
+
+    private fun applyDefaultMaxTokens(
+        request: JSONObject,
+        config: AgentModelClient.ModelConfig,
+        compat: OpenAiChatProtocolCompat,
+        messages: JSONArray,
+        tools: JSONArray,
+    ) {
+        if (request.has("max_tokens") || request.has("max_completion_tokens")) return
+        val estimatedChars = messages.toString().length + tools.toString().length
+        ProtocolCompat.resolveMaxOutputTokens(
+            requestedMaxTokens = config.knownMaxOutputTokens,
+            contextWindow = config.knownContextWindow,
+            estimatedInputChars = estimatedChars,
+        )?.let { limit ->
+            request.put(compat.maxTokensField.wireKey, limit)
+        }
     }
 
     private fun sanitizeTemperature(request: JSONObject, compat: OpenAiChatProtocolCompat) {
@@ -187,7 +211,11 @@ internal object OpenAiChatCompletionsProvider : AgentProviderClient {
         }
     }
 
-    private fun applyAnthropicCacheControl(messages: JSONArray, tools: JSONArray) {
+    private fun applyAnthropicCacheControl(
+        messages: JSONArray,
+        tools: JSONArray,
+        skipTrailingCompactionPrompt: Boolean = false,
+    ) {
         fun ephemeralMarker() = JSONObject().put("type", "ephemeral")
         fun markMessageText(message: JSONObject): Boolean {
             val content = message.opt("content")
@@ -227,7 +255,12 @@ internal object OpenAiChatCompletionsProvider : AgentProviderClient {
         if (tools.length() > 0) {
             tools.optJSONObject(tools.length() - 1)?.put("cache_control", ephemeralMarker())
         }
-        for (i in messages.length() - 1 downTo 0) {
+        val lastSearchIndex = if (skipTrailingCompactionPrompt && messages.length() >= 2) {
+            messages.length() - 2
+        } else {
+            messages.length() - 1
+        }
+        for (i in lastSearchIndex downTo 0) {
             val msg = messages.optJSONObject(i) ?: continue
             val role = msg.optString("role")
             if ((role == "user" || role == "assistant" || role == "tool") && markMessageText(msg)) {

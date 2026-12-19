@@ -47,14 +47,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
-import io.github.mangi.eta.core.AppStrings
 import io.github.mangi.eta.ui.app.LocalAppearanceSettings
 import io.github.mangi.eta.ui.components.EtaMonospace
 import io.github.mangi.eta.ui.components.StatusError
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
 import io.github.mangi.eta.ui.markdown.MarkdownTone
 import io.github.mangi.eta.ui.markdown.StaticMarkdown
+import io.github.mangi.eta.ui.model.CompactionStatus
 import io.github.mangi.eta.ui.model.SystemNoticeMessageUi
+import io.github.mangi.eta.ui.model.compactionStatus
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
@@ -132,21 +133,10 @@ internal fun stripCompactionMachineHeader(content: String): String {
     return if (headerEnd >= 0) trimmed.substring(headerEnd + 2).trim() else trimmed
 }
 
-internal fun isCompactionFailureDetail(detail: String?): Boolean {
-    val text = detail?.trim().orEmpty()
-    if (text.isEmpty()) return false
-    return text.startsWith("上下文压缩失败") ||
-        text.startsWith("上下文压缩已中断") ||
-        text.startsWith("上下文压缩已停止") ||
-        text == AppStrings.get(R.string.ui_misc_compaction_failed, "上下文压缩失败") ||
-        text == AppStrings.get(R.string.ui_misc_compaction_interrupted, "上下文压缩已中断") ||
-        text == AppStrings.get(R.string.ui_misc_compaction_stopped, "上下文压缩已停止")
-}
-
 /**
  * 上下文压缩时间线胶囊：
  * - 运行中展示图标脉冲，不可点击；
- * - 失败态展示轻量错误着色；
+ * - 失败态展示轻量错误着色与具体原因，不回退挂载其他压缩摘要；
  * - 完成后保持精炼单行并附带右箭头，点击弹出 GlassBottomSheet 查看完整压缩摘要。
  */
 @Composable
@@ -154,40 +144,43 @@ internal fun ContextCompactionMarker(
     message: SystemNoticeMessageUi,
     modifier: Modifier = Modifier,
 ) {
+    val status = message.compactionStatus()
+    val running = status == CompactionStatus.Running
+    val failed = status == CompactionStatus.Failed
+    val succeeded = status == CompactionStatus.Succeeded
     val historyIndex = LocalCompactionHistorySummaries.current
-    val fallbackEntry = remember(historyIndex, message.summaryText, message.archiveId) {
-        if (message.summaryText.isNullOrBlank()) historyIndex.resolve(message.archiveId) else null
+    val fallbackEntry = remember(status, historyIndex, message.summaryText, message.archiveId) {
+        if (succeeded && message.summaryText.isNullOrBlank()) historyIndex.resolve(message.archiveId) else null
     }
-    val resolvedSummary = remember(message.summaryText, fallbackEntry) {
-        message.summaryText?.takeIf(String::isNotBlank) ?: fallbackEntry?.summaryText
+    val resolvedSummary = remember(status, message.summaryText, fallbackEntry) {
+        if (succeeded) message.summaryText?.takeIf(String::isNotBlank) ?: fallbackEntry?.summaryText else null
     }
-    val resolvedCoveredTurns = message.coveredUserTurns ?: fallbackEntry?.coveredUserTurns
-    val failed = !message.running && isCompactionFailureDetail(message.detail)
+    val resolvedCoveredTurns = if (succeeded) message.coveredUserTurns ?: fallbackEntry?.coveredUserTurns else null
     val hasMetrics = message.archiveId.isNotBlank() ||
         message.tokensBefore != null ||
         message.usage != null ||
         resolvedCoveredTurns != null
-    val canInspect = !message.running && !failed && (resolvedSummary != null || hasMetrics)
+    val canInspect = succeeded && (resolvedSummary != null || hasMetrics)
     var showSheet by rememberSaveable(message.id) { mutableStateOf(false) }
 
-    val pulseAlpha = rememberActivePulse(active = message.running, label = "compaction_pulse")
+    val pulseAlpha = rememberActivePulse(active = running, label = "compaction_pulse")
     val colors = MiuixTheme.colorScheme
-    val pillShape = RoundedCornerShape(percent = 50)
+    val pillShape = if (failed) RoundedCornerShape(16.dp) else RoundedCornerShape(percent = 50)
     val containerColor = if (failed) StatusError.copy(alpha = 0.08f) else colors.surfaceContainer
     val borderColor = if (failed) StatusError.copy(alpha = 0.28f) else colors.outline.copy(alpha = 0.45f)
-    val iconTint = when {
-        message.running -> colors.primary
-        failed -> StatusError
-        else -> colors.onSurfaceVariantSummary
+    val iconTint = when (status) {
+        CompactionStatus.Running -> colors.primary
+        CompactionStatus.Failed -> StatusError
+        CompactionStatus.Succeeded -> colors.onSurfaceVariantSummary
     }
     val textColor = if (failed) StatusError else colors.onSurfaceVariantSummary
 
-    val pillLabel = when {
-        message.running -> message.detail?.takeIf(String::isNotBlank)
+    val pillLabel = when (status) {
+        CompactionStatus.Running -> message.detail?.takeIf(String::isNotBlank)
             ?: stringResource(R.string.context_compaction)
-        failed -> message.detail?.takeIf(String::isNotBlank)
+        CompactionStatus.Failed -> message.detail?.takeIf(String::isNotBlank)
             ?: stringResource(R.string.ui_misc_compaction_failed)
-        else -> buildList {
+        CompactionStatus.Succeeded -> buildList {
             add(stringResource(R.string.compaction_marker_done))
             when {
                 resolvedCoveredTurns != null && resolvedCoveredTurns > 0 ->
@@ -228,7 +221,7 @@ internal fun ContextCompactionMarker(
                 contentDescription = null,
                 modifier = Modifier
                     .size(12.5.dp)
-                    .graphicsLayer(alpha = if (message.running) pulseAlpha else 1f),
+                    .graphicsLayer(alpha = if (running) pulseAlpha else 1f),
                 tint = iconTint,
             )
             Spacer(modifier = Modifier.width(6.dp))
@@ -236,7 +229,7 @@ internal fun ContextCompactionMarker(
                 text = pillLabel,
                 style = MiuixTheme.textStyles.footnote1.copy(fontFeatureSettings = "tnum"),
                 color = textColor,
-                maxLines = 1,
+                maxLines = if (failed) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
             )
             if (canInspect) {
@@ -271,180 +264,203 @@ private fun ContextCompactionSheet(
     coveredUserTurns: Int?,
     onDismiss: () -> Unit,
 ) {
+    val copyContent = summaryText?.trim().orEmpty()
     GlassBottomSheet(
         show = show,
         backdrop = currentGlassOverlayBackdrop(),
         progressiveBlur = LocalAppearanceSettings.current.progressiveBlurEnabled,
         title = stringResource(R.string.compaction_sheet_title),
+        headerBottomContent = {
+            ContextCompactionSheetHeader(
+                message = message,
+                copyContent = copyContent,
+                coveredUserTurns = coveredUserTurns,
+            )
+        },
         onDismissRequest = onDismiss,
     ) { innerPadding ->
-        val density = LocalDensity.current
-        val maxSheetHeight = with(density) { LocalWindowInfo.current.containerSize.height.toDp() } * 0.78f
-        val colors = MiuixTheme.colorScheme
-        @Suppress("DEPRECATION")
-        val clipboardManager = LocalClipboardManager.current
-        val copyContent = summaryText?.trim().orEmpty()
-        var copied by remember(copyContent) { mutableStateOf(false) }
-        LaunchedEffect(copied) {
-            if (copied) {
-                delay(1_400L)
-                copied = false
-            }
-        }
+        ContextCompactionSheetBody(
+            copyContent = copyContent,
+            contentPadding = innerPadding,
+        )
+    }
+}
 
-        val metaParts = buildList {
-            if (coveredUserTurns != null && coveredUserTurns > 0) {
-                add(
-                    pluralStringResource(
-                        R.plurals.compaction_sheet_covered_turns,
-                        coveredUserTurns,
-                        coveredUserTurns,
-                    ),
-                )
-            }
-            message.tokensBefore?.takeIf { it > 0 }?.let { before ->
-                add(stringResource(R.string.compaction_sheet_tokens_before, formatExactTokenCount(before)))
-            }
-            message.usage?.outputTokens?.takeIf { it > 0 }?.let { out ->
-                add(stringResource(R.string.compaction_sheet_summary_tokens, formatExactTokenCount(out)))
-            }
-            message.usage?.llmMs?.takeIf { it > 0L }?.let { ms ->
-                add(formatStatDuration(ms))
-            }
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ContextCompactionSheetHeader(
+    message: SystemNoticeMessageUi,
+    copyContent: String,
+    coveredUserTurns: Int?,
+) {
+    val colors = MiuixTheme.colorScheme
+    @Suppress("DEPRECATION")
+    val clipboardManager = LocalClipboardManager.current
+    var copied by remember(copyContent) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_400L)
+            copied = false
         }
+    }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxSheetHeight)
-                .padding(innerPadding)
-                .navigationBarsPadding()
-                .padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+    val metaParts = buildList {
+        if (coveredUserTurns != null && coveredUserTurns > 0) {
+            add(
+                pluralStringResource(
+                    R.plurals.compaction_sheet_covered_turns,
+                    coveredUserTurns,
+                    coveredUserTurns,
+                ),
+            )
+        }
+        message.tokensBefore?.takeIf { it > 0 }?.let { before ->
+            add(stringResource(R.string.compaction_sheet_tokens_before, formatExactTokenCount(before)))
+        }
+        message.usage?.outputTokens?.takeIf { it > 0 }?.let { out ->
+            add(stringResource(R.string.compaction_sheet_summary_tokens, formatExactTokenCount(out)))
+        }
+        message.usage?.llmMs?.takeIf { it > 0L }?.let { ms ->
+            add(formatStatDuration(ms))
+        }
+    }
+
+    // 固定在 GlassBottomSheet 的 headerBottomContent 中，保证元信息与复制按钮始终位于渐进模糊层之上。
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        FlowRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // 顶部固定元信息与一键复制：滚动长摘要时操作按钮始终可达。
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FlowRow(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (message.archiveId.isNotBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .squircleSurface(
-                                    color = colors.surfaceContainer,
-                                    cornerRadius = 6.dp,
-                                )
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = message.archiveId,
-                                style = MiuixTheme.textStyles.footnote2.copy(
-                                    fontFamily = EtaMonospace,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                color = colors.onSurfaceVariantSummary,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                    if (metaParts.isNotEmpty()) {
-                        Text(
-                            text = metaParts.joinToString(" · "),
-                            style = MiuixTheme.textStyles.footnote2.copy(
-                                fontFeatureSettings = "tnum",
-                                lineHeight = 18.sp,
-                            ),
-                            color = colors.onSurfaceVariantSummary,
-                        )
-                    }
-                }
-                if (copyContent.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .squircleSurface(
-                                color = colors.onSurface.copy(
-                                    alpha = if (colors.surface.luminance() < 0.5f) 0.09f else 0.059f,
-                                ),
-                                cornerRadius = 16.dp,
-                            )
-                            .clickable {
-                                @Suppress("DEPRECATION")
-                                clipboardManager.setText(AnnotatedString(copyContent))
-                                copied = true
-                            }
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Icon(
-                            painter = rememberSymbolPainter(if (copied) MiuixIcons.Symbol.Ok else MiuixIcons.Symbol.Copy),
-                            contentDescription = null,
-                            modifier = Modifier.size(13.dp),
-                            tint = if (copied) colors.primary else colors.onSurfaceSecondary,
-                        )
-                        Text(
-                            text = stringResource(if (copied) R.string.copy_copied else R.string.ui_copy_4edd1d),
-                            style = MiuixTheme.textStyles.footnote1,
-                            color = if (copied) colors.primary else colors.onSurfaceSecondary,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-
-            // 摘要正文卡片：使用 StaticMarkdown 完整排版标题、列表与关键线索，支持长按选择。
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+            if (message.archiveId.isNotBlank()) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
                         .squircleSurface(
                             color = colors.surfaceContainer,
-                            cornerRadius = 14.dp,
+                            cornerRadius = 6.dp,
                         )
-                        .squircleBorder(
-                            width = 0.5.dp,
-                            color = colors.outline.copy(alpha = 0.45f),
-                            cornerRadius = 14.dp,
-                        )
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    if (copyContent.isNotEmpty()) {
-                        SelectionContainer {
-                            StaticMarkdown(
-                                content = copyContent,
-                                tone = MarkdownTone.Answer,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = stringResource(R.string.compaction_sheet_empty_legacy),
-                            style = MiuixTheme.textStyles.body2,
-                            color = colors.onSurfaceVariantSummary,
-                        )
-                    }
+                    Text(
+                        text = message.archiveId,
+                        style = MiuixTheme.textStyles.footnote2.copy(
+                            fontFamily = EtaMonospace,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = colors.onSurfaceVariantSummary,
+                        maxLines = 1,
+                    )
                 }
+            }
+            if (metaParts.isNotEmpty()) {
                 Text(
-                    text = stringResource(R.string.compaction_sheet_footer_note),
-                    style = MiuixTheme.textStyles.footnote2,
-                    color = colors.onSurfaceVariantSummary.copy(alpha = 0.78f),
-                    modifier = Modifier.padding(horizontal = 4.dp),
+                    text = metaParts.joinToString(" · "),
+                    style = MiuixTheme.textStyles.footnote2.copy(
+                        fontFeatureSettings = "tnum",
+                        lineHeight = 18.sp,
+                    ),
+                    color = colors.onSurfaceVariantSummary,
                 )
             }
         }
+        if (copyContent.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .squircleSurface(
+                        color = colors.onSurface.copy(
+                            alpha = if (colors.surface.luminance() < 0.5f) 0.09f else 0.059f,
+                        ),
+                        cornerRadius = 16.dp,
+                    )
+                    .clickable {
+                        @Suppress("DEPRECATION")
+                        clipboardManager.setText(AnnotatedString(copyContent))
+                        copied = true
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    painter = rememberSymbolPainter(if (copied) MiuixIcons.Symbol.Ok else MiuixIcons.Symbol.Copy),
+                    contentDescription = null,
+                    modifier = Modifier.size(13.dp),
+                    tint = if (copied) colors.primary else colors.onSurfaceSecondary,
+                )
+                Text(
+                    text = stringResource(if (copied) R.string.copy_copied else R.string.ui_copy_4edd1d),
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = if (copied) colors.primary else colors.onSurfaceSecondary,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContextCompactionSheetBody(
+    copyContent: String,
+    contentPadding: PaddingValues,
+) {
+    val density = LocalDensity.current
+    val maxSheetHeight = with(density) { LocalWindowInfo.current.containerSize.height.toDp() } * 0.78f
+    val colors = MiuixTheme.colorScheme
+
+    // verticalScroll 置于 contentPadding 之前，使摘要正文滚动时平滑进入顶栏渐进模糊带背后。
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = maxSheetHeight)
+            .verticalScroll(rememberScrollState())
+            .padding(contentPadding)
+            .navigationBarsPadding()
+            .padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .squircleSurface(
+                    color = colors.surfaceContainer,
+                    cornerRadius = 14.dp,
+                )
+                .squircleBorder(
+                    width = 0.5.dp,
+                    color = colors.outline.copy(alpha = 0.45f),
+                    cornerRadius = 14.dp,
+                )
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            if (copyContent.isNotEmpty()) {
+                SelectionContainer {
+                    StaticMarkdown(
+                        content = copyContent,
+                        tone = MarkdownTone.Answer,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            } else {
+                Text(
+                    text = stringResource(R.string.compaction_sheet_empty_legacy),
+                    style = MiuixTheme.textStyles.body2,
+                    color = colors.onSurfaceVariantSummary,
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.compaction_sheet_footer_note),
+            style = MiuixTheme.textStyles.footnote2,
+            color = colors.onSurfaceVariantSummary.copy(alpha = 0.78f),
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
     }
 }
 

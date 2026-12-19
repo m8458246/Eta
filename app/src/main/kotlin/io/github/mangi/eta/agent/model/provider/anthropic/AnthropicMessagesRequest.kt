@@ -5,8 +5,10 @@ import io.github.mangi.eta.agent.model.AgentMessage
 import io.github.mangi.eta.agent.model.AgentMessageTransforms
 import io.github.mangi.eta.agent.model.AgentToolDefinition
 import io.github.mangi.eta.agent.model.AgentUserContentPart
+import io.github.mangi.eta.agent.model.AgentUserTurnOrigin
 import io.github.mangi.eta.agent.model.ProviderReplayState
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
+import io.github.mangi.eta.agent.model.provider.CustomBodyFilter
 import io.github.mangi.eta.agent.model.provider.DataUrlImage
 import io.github.mangi.eta.agent.model.provider.EndpointKind
 import io.github.mangi.eta.agent.model.provider.ProtocolCompat
@@ -18,10 +20,6 @@ import org.json.JSONObject
 
 internal object AnthropicMessagesRequest {
     private val TOP_LEVEL_COMBINATORS = listOf("oneOf", "anyOf", "allOf")
-    private val COMPACTION_PROTECTED_FIELDS = setOf(
-        "model", "stream", "messages", "input", "instructions", "system",
-        "system_instruction", "tools", "tool_choice",
-    )
 
     fun build(
         config: AgentModelClient.ModelConfig,
@@ -60,7 +58,11 @@ internal object AnthropicMessagesRequest {
                     appendTurn(
                         turns = turns,
                         role = "user",
-                        blocks = convertUserParts(message.parts, isTransient = message.isTransientObservation),
+                        blocks = convertUserParts(
+                            message.parts,
+                            isTransient = message.isTransientObservation ||
+                                message.origin == AgentUserTurnOrigin.COMPACTION_PROMPT,
+                        ),
                     )
                     index++
                 }
@@ -123,11 +125,7 @@ internal object AnthropicMessagesRequest {
 
         // Anthropic 修改 tool_choice 会使整个 messages 缓存失效；压缩主路径保持与对话一致的 tool_choice，
         // 靠指令禁止调用工具并在流中拦截，从而兼顾 tools/system/messages 全链路缓存命中。
-        val customBody = if (purpose == ProviderRequestPurpose.COMPACTION) {
-            config.customBody.filterNot { it.key in COMPACTION_PROTECTED_FIELDS }
-        } else {
-            config.customBody
-        }
+        val customBody = CustomBodyFilter.sanitize(config.customBody)
         return JSONObject()
             .put("model", config.model)
             .put("max_tokens", compat.defaultMaxTokens)
@@ -273,13 +271,15 @@ internal object AnthropicMessagesRequest {
         markCacheBreakpoint: Boolean,
     ): JSONArray {
         if (markCacheBreakpoint && turns.isNotEmpty()) {
-            val lastTurn = turns.last()
-            // 观察截图只活一轮，断点落在它之前才能被下一轮命中；思考块不可标记，空文本标记会被拒绝。
-            val target = lastTurn.blocks.lastOrNull { pending ->
-                !pending.isTransient && when (pending.json.optString("type")) {
-                    "text" -> pending.json.optString("text").isNotEmpty()
-                    "image", "tool_result", "tool_use", "document" -> true
-                    else -> false
+            // 观察截图与一次性压缩指令只活本轮，断点回落到它们之前的最后一个稳定历史块上，
+            // 既命中热缓存又避免为一次性指令支付 cache write 费用；思考块不可标记，空文本标记会被拒绝。
+            val target = turns.asReversed().firstNotNullOfOrNull { turn ->
+                turn.blocks.lastOrNull { pending ->
+                    !pending.isTransient && when (pending.json.optString("type")) {
+                        "text" -> pending.json.optString("text").isNotEmpty()
+                        "image", "tool_result", "tool_use", "document" -> true
+                        else -> false
+                    }
                 }
             }
             target?.let { cacheBreakpoint(it.json) }

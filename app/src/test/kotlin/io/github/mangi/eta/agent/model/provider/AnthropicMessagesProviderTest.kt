@@ -255,6 +255,26 @@ class AnthropicMessagesProviderTest {
             AgentWebToolCatalog.appendTo(array)
             array.put(
                 AgentToolSchema.function(
+                    name = "top_level_union",
+                    description = "顶层组合子",
+                    parameters = JSONObject()
+                        .put("type", "object")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put("url", JSONObject().put("type", "string"))
+                                .put("document_id", JSONObject().put("type", "string")),
+                        )
+                        .put(
+                            "oneOf",
+                            JSONArray()
+                                .put(JSONObject().put("required", JSONArray().put("url")))
+                                .put(JSONObject().put("required", JSONArray().put("document_id"))),
+                        ),
+                ),
+            )
+            array.put(
+                AgentToolSchema.function(
                     name = "nested",
                     description = "嵌套组合子",
                     parameters = JSONObject().put("type", "object").put(
@@ -1033,6 +1053,80 @@ class AnthropicMessagesProviderTest {
         val tool = fireworks.getJSONArray("tools").getJSONObject(0)
         assertFalse(tool.has("cache_control"))
         assertTrue(fireworks.getJSONArray("system").getJSONObject(0).has("cache_control"))
+    }
+
+    @Test
+    fun customBodyCannotOverrideCoreProtocolFieldsOnChatRequests() {
+        val built = AnthropicMessagesProvider.buildRequestJson(
+            config = AgentModelClient.ModelConfig(
+                providerType = ProviderTypes.ANTHROPIC,
+                providerSourceType = ProviderSourceTypes.ANTHROPIC,
+                baseUrl = "https://api.anthropic.com",
+                apiKey = "test-key",
+                model = "claude-sonnet-5",
+                systemPrompt = "系统提示",
+                customBody = listOf(
+                    CustomBody("model", JsonPrimitive("hijacked")),
+                    CustomBody("stream", JsonPrimitive(false)),
+                    CustomBody("messages", JsonPrimitive("broken")),
+                    CustomBody("system", JsonPrimitive("broken")),
+                    CustomBody("tools", JsonPrimitive("broken")),
+                    CustomBody("temperature", JsonPrimitive(0.5)),
+                    CustomBody("top_p", JsonPrimitive(0.9)),
+                ),
+            ),
+            messages = listOf(AgentMessage.system("系统提示"), AgentMessage.userText("你好")),
+            tools = listOf(
+                AgentToolDefinition.of(
+                    name = "lookup",
+                    description = "查询",
+                    parameters = JSONObject().put("type", "object"),
+                ),
+            ),
+        )
+
+        assertEquals("claude-sonnet-5", built.getString("model"))
+        assertTrue(built.getBoolean("stream"))
+        assertEquals(1, built.getJSONArray("messages").length())
+        assertEquals(1, built.getJSONArray("system").length())
+        assertEquals(1, built.getJSONArray("tools").length())
+        assertEquals(0.5, built.getDouble("temperature"), 0.0001)
+        assertEquals(0.9, built.getDouble("top_p"), 0.0001)
+    }
+
+    @Test
+    fun compactionCacheBreakpointLandsOnHistoryPrefixInsteadOfEphemeralCompactionPrompt() {
+        val body = AnthropicMessagesProvider.buildRequestJson(
+            config = AgentModelClient.ModelConfig(
+                providerType = ProviderTypes.ANTHROPIC,
+                providerSourceType = ProviderSourceTypes.ANTHROPIC,
+                baseUrl = "https://api.anthropic.com",
+                apiKey = "test-key",
+                model = "claude-sonnet-5",
+                systemPrompt = "系统提示",
+            ),
+            messages = listOf(
+                AgentMessage.system("系统提示"),
+                AgentMessage.userText("第一轮问题"),
+                AgentMessage.assistant(content = "第一轮回答"),
+                AgentMessage.userText("请生成摘要", origin = AgentUserTurnOrigin.COMPACTION_PROMPT),
+            ),
+            tools = listOf(
+                AgentToolDefinition.of(
+                    name = "lookup",
+                    description = "查询",
+                    parameters = JSONObject().put("type", "object"),
+                ),
+            ),
+            purpose = ProviderRequestPurpose.COMPACTION,
+        )
+
+        val sentMessages = body.getJSONArray("messages")
+        assertEquals(3, sentMessages.length())
+        val assistantTurnBlock = sentMessages.getJSONObject(1).getJSONArray("content").getJSONObject(0)
+        val compactionPromptBlock = sentMessages.getJSONObject(2).getJSONArray("content").getJSONObject(0)
+        assertTrue(assistantTurnBlock.has("cache_control"))
+        assertFalse(compactionPromptBlock.has("cache_control"))
     }
 
     private fun signedToolAssistant(

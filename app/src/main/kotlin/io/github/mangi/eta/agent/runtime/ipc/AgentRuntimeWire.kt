@@ -5,7 +5,10 @@ import io.github.mangi.eta.agent.model.AssistantScreenContextProjection
 
 import android.content.ComponentName
 import android.content.Intent
+import android.os.Binder
 import android.os.Bundle
+import android.os.Message
+import android.os.Messenger
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import io.github.mangi.eta.agent.model.AgentConversationCodec
@@ -186,7 +189,8 @@ internal object AgentRuntimeWire {
     private const val MAX_RESULT_REASONING_CHARS = 32_000
     private const val MAX_DRAIN_CONTENT_CHARS = 16_000
     private const val MAX_DRAIN_REASONING_CHARS = 4_000
-    private const val MAX_COMPACTION_SUMMARY_WIRE_CHARS = 12_000
+    private const val MAX_COMPACTION_SUMMARY_WIRE_CHARS = 32_000
+    private const val MAX_COMPACTION_ERROR_WIRE_CHARS = 512
     private const val TRUNCATED_SUFFIX = "\n\n[跨进程结果过长，已截断]"
     private const val MAX_START_REQUEST_PARCEL_BYTES = 768 * 1024
 
@@ -438,6 +442,53 @@ internal object AgentRuntimeWire {
             )
         } catch (throwable: Throwable) {
             closeImageDescriptors(bundle)
+            throw throwable
+        }
+    }
+
+    /**
+     * 发送 `MSG_START_RUN`。
+     *
+     * 同进程 [Messenger] 不经过 Binder Parcel 序列化，必须像 [AgentWireText] 一样显式复制图片描述符所有权，
+     * 使调用方在发送返回后即可立即关闭自身的传输资源，无需与 Runtime 后台物化竞态。
+     */
+    fun sendStartRequest(target: Messenger, message: Message) {
+        val original = message.data
+        var localCopy: Bundle? = null
+        var sentThroughWireText = false
+        try {
+            if (target.binder is Binder) {
+                val copy = duplicateImageDescriptorsForLocalSend(original)
+                localCopy = copy
+                message.data = copy
+            }
+            sentThroughWireText = true
+            AgentWireText.send(target, message)
+            localCopy = null
+        } finally {
+            localCopy?.let(::closeImageDescriptors)
+            if (!sentThroughWireText) AgentWireText.close(original)
+        }
+    }
+
+    private fun duplicateImageDescriptorsForLocalSend(bundle: Bundle): Bundle {
+        val copy = Bundle(bundle)
+        val images = bundle.getParcelableArrayList(KEY_IMAGES, Bundle::class.java) ?: return copy
+        val copiedImages = ArrayList<Bundle>(images.size)
+        try {
+            images.forEach { image ->
+                val imageCopy = Bundle(image)
+                image.getParcelable(KEY_IMAGE_FD, ParcelFileDescriptor::class.java)?.let { fd ->
+                    imageCopy.putParcelable(KEY_IMAGE_FD, fd.dup())
+                }
+                copiedImages += imageCopy
+            }
+            copy.putParcelableArrayList(KEY_IMAGES, copiedImages)
+            return copy
+        } catch (throwable: Throwable) {
+            copiedImages.forEach { image ->
+                runCatching { image.getParcelable(KEY_IMAGE_FD, ParcelFileDescriptor::class.java)?.close() }
+            }
             throw throwable
         }
     }
@@ -802,6 +853,9 @@ internal object AgentRuntimeWire {
                 if (event.coveredUserTurns > 0) {
                     putInt("compaction_covered_turns", event.coveredUserTurns)
                 }
+                if (event.errorDetail.isNotBlank()) {
+                    putString("compaction_error_detail", event.errorDetail.take(MAX_COMPACTION_ERROR_WIRE_CHARS))
+                }
                 event.usage?.takeUnless { it.isEmpty }?.let { putTokenUsage(it, prefix = "compaction_usage_") }
             }
 
@@ -996,6 +1050,7 @@ internal object AgentRuntimeWire {
             archiveId = bundle.getString("compaction_archive_id").orEmpty(),
             summaryText = bundle.getString("compaction_summary").orEmpty(),
             coveredUserTurns = bundle.getInt("compaction_covered_turns", 0),
+            errorDetail = bundle.getString("compaction_error_detail").orEmpty(),
         )
         "model_retry_scheduled" -> AgentEvent.ModelRetryScheduled(
             round = bundle.getInt("round"),
